@@ -8,7 +8,10 @@ use sshash_lib::{Kmer, KmerBits, dispatch_on_k};
 use tracing::info;
 
 use crate::index::build_poison::{build_poison_table, verify_poison_table};
-use crate::index::paths::{IndexPaths, POISON_EXT, POISON_JSON_EXT, index_artifact_path};
+use crate::index::checksums::{HashingWriter, IndexChecksums};
+use crate::index::paths::{
+    CHECKSUMS_EXT, IndexLayout, IndexPaths, POISON_EXT, POISON_JSON_EXT, index_artifact_path,
+};
 use crate::index::reference_index::ReferenceIndex;
 
 #[derive(Args, Debug)]
@@ -62,14 +65,26 @@ pub fn run(args: BuildPoisonArgs) -> Result<()> {
     let paths = IndexPaths::resolve(&args.index);
     let poison_path = index_artifact_path(paths.prefix(), POISON_EXT);
     info!("Saving poison table to {}", poison_path.display());
-    let mut poison_file = std::fs::File::create(&poison_path)?;
-    table.save(&mut poison_file)?;
+    let poison_file = std::fs::File::create(&poison_path)?;
+    let mut poison_writer = HashingWriter::new(std::io::BufWriter::new(poison_file));
+    table.save(&mut poison_writer)?;
+    let poison_cs = poison_writer.finish()?;
 
     // Save stats JSON
     let json_path = index_artifact_path(paths.prefix(), POISON_JSON_EXT);
     info!("Saving poison stats to {}", json_path.display());
-    let mut json_file = std::fs::File::create(&json_path)?;
-    table.save_stats_json(&mut json_file)?;
+    let json_file = std::fs::File::create(&json_path)?;
+    let mut json_writer = HashingWriter::new(std::io::BufWriter::new(json_file));
+    table.save_stats_json(&mut json_writer)?;
+    let json_cs = json_writer.finish()?;
+
+    if paths.layout() == IndexLayout::Current {
+        let checksums_path = index_artifact_path(paths.prefix(), CHECKSUMS_EXT);
+        IndexChecksums::upsert_and_save(
+            &checksums_path,
+            [(POISON_EXT, poison_cs), (POISON_JSON_EXT, json_cs)],
+        )?;
+    }
 
     let elapsed = start.elapsed().as_secs_f64();
     info!(

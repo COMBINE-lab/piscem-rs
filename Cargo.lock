@@ -1677,6 +1677,7 @@ dependencies = [
  "ahash",
  "anyhow",
  "clap",
+ "crc32fast",
  "crossbeam",
  "dashmap",
  "epserde",
