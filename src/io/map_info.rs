@@ -6,6 +6,15 @@ use anyhow::Result;
 
 use crate::index::reference_index::RefSigInfo;
 
+/// Summary counts from optional in-memory `seqproc` preprocessing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct SeqprocMapStats {
+    pub total_fragments: u64,
+    pub accepted_fragments: u64,
+    pub rejected_fragments: u64,
+    pub failed_parsing: u64,
+}
+
 /// All parameters needed to write a map_info.json file.
 pub struct MapInfoParams<'a> {
     pub path: &'a Path,
@@ -28,6 +37,7 @@ pub struct MapInfoParams<'a> {
     pub producer_measurement: Option<&'a thread_broker::ProducerMeasurementStats>,
     pub consumer_measurement: Option<&'a crate::io::threads::ConsumerMeasurement>,
     pub pipeline_tuning: Option<&'a crate::io::fastx::PipelineTuning>,
+    pub seqproc_stats: Option<&'a SeqprocMapStats>,
     pub index_path: &'a Path,
     pub k: usize,
     pub m: usize,
@@ -91,6 +101,9 @@ pub fn write_map_info(params: &MapInfoParams) -> Result<()> {
     if let Some(tuning) = params.pipeline_tuning {
         info["pipeline_tuning"] = serde_json::to_value(tuning)?;
     }
+    if let Some(seqproc_stats) = params.seqproc_stats {
+        info["seqproc"] = serde_json::to_value(seqproc_stats)?;
+    }
 
     let file = std::fs::File::create(params.path)?;
     let writer = std::io::BufWriter::new(file);
@@ -125,6 +138,7 @@ mod tests {
             producer_measurement: None,
             consumer_measurement: None,
             pipeline_tuning: None,
+            seqproc_stats: None,
             index_path: &index_path,
             k: 31,
             m: 19,
@@ -180,6 +194,7 @@ mod tests {
             producer_measurement: None,
             consumer_measurement: None,
             pipeline_tuning: None,
+            seqproc_stats: None,
             index_path: &index_path,
             k: 31,
             m: 19,
@@ -265,6 +280,12 @@ mod tests {
             producer_measurement: Some(&producer_measurement),
             consumer_measurement: Some(&measurement),
             pipeline_tuning: Some(&tuning),
+            seqproc_stats: Some(&SeqprocMapStats {
+                total_fragments: 100,
+                accepted_fragments: 95,
+                rejected_fragments: 5,
+                failed_parsing: 0,
+            }),
             index_path: &index_path,
             k: 31,
             m: 19,
@@ -296,5 +317,9 @@ mod tests {
         assert_eq!(value["consumer_measurement"]["output_flush_nanos"], 2);
         assert_eq!(value["pipeline_tuning"]["reader_batch_size"], 1024);
         assert_eq!(value["pipeline_tuning"]["progress_flush_every"], 64);
+        assert_eq!(value["seqproc"]["total_fragments"], 100);
+        assert_eq!(value["seqproc"]["accepted_fragments"], 95);
+        assert_eq!(value["seqproc"]["rejected_fragments"], 5);
+        assert_eq!(value["seqproc"]["failed_parsing"], 0);
     }
 }

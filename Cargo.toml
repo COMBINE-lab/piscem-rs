@@ -62,6 +62,8 @@ rapidgzip-cpu-accounting = ["rapidgzip", "rapidgzip-core/cpu-accounting"]
 # harness. Exact event-time accounting is part of the normal `rapidgzip`
 # integration because it is the production broker signal.
 rapidgzip-busy-time-accounting = ["rapidgzip"]
+# Native in-memory read preprocessing via seqproc's synchronized batch stream.
+seqproc = ["dep:seqproc"]
 
 [dependencies]
 seq_geom_parser = { version = "1.1.0", path = "crates/seq_geom_parser" }
@@ -139,6 +141,7 @@ thread-broker = { version = "0.1.0", path = "crates/thread-broker" }
 
 # Serial gzip decoding (see `io::fastx::open_serial`).
 sirocco = "0.3"
+seqproc = { path = "../seqproc", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
@@ -187,3 +190,13 @@ required-features = ["rapidgzip"]
 [[test]]
 name = "decode_parallelism"
 required-features = ["rapidgzip"]
+
+[[test]]
+name = "seqproc_pipeline"
+required-features = ["seqproc"]
+
+# Local dev patch: antisequence 0.1.0 on crates.io pulls needletail 0.5 (lzma-sys),
+# which conflicts with sshash-lib's needletail 0.7 (liblzma-sys). Remove once
+# antisequence 0.1.1+ with needletail 0.7 is published.
+[patch.crates-io]
+antisequence = { path = "../ANTISEQUENCE" }
