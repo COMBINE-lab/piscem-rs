@@ -195,12 +195,26 @@ where
 // TinyDictionary-based variants will add their own load/save paths.
 // ---------------------------------------------------------------------------
 impl ReferenceIndex<Dictionary, ContigTable> {
-    /// Load a reference index from files with the given path prefix.
+    /// Load a reference index from files with the given path prefix into owned
+    /// heap memory (default; best steady-state lookup throughput for single-process
+    /// runs via 2 MiB transparent huge pages).
     ///
     /// Loads the dictionary, contig table, and reference info. Optionally
     /// loads the equivalence class table if `load_ec` is true and the
     /// poison table if `load_poison` is true (and their files exist).
     pub fn load(prefix: &Path, load_ec: bool, load_poison: bool) -> Result<Self> {
+        Self::load_with_mmap(prefix, load_ec, load_poison, false)
+    }
+
+    /// Load a reference index, optionally memory-mapping `.ctab` and `.ectab`
+    /// via zero-copy `epserde` mmap (`use_mmap = true`) to cut startup latency
+    /// and share index pages across concurrent processes.
+    pub fn load_with_mmap(
+        prefix: &Path,
+        load_ec: bool,
+        load_poison: bool,
+        use_mmap: bool,
+    ) -> Result<Self> {
         let paths = resolve_for_load(prefix)?;
 
         let mut checked_exts = vec![DICT_EXT, DICT_MPHF_EXT, CTAB_EXT, REFINFO_EXT];
@@ -223,11 +237,19 @@ impl ReferenceIndex<Dictionary, ContigTable> {
         })?;
         info!("  k={}, {} strings", dict.k(), dict.num_strings());
 
-        // 2. Load contig table (zero-copy epserde mmap)
+        // 2. Load contig table (owned heap by default, or zero-copy mmap when requested)
         let ctab_path = paths.file(CTAB_EXT);
         info!("Loading contig table from {}", ctab_path.display());
-        let contig_table = ContigTable::load_file(&ctab_path)
-            .with_context(|| format!("failed to load {}", ctab_path.display()))?;
+        let contig_table = if use_mmap {
+            ContigTable::load_file(&ctab_path)
+                .with_context(|| format!("failed to load {}", ctab_path.display()))?
+        } else {
+            let ctab_file = std::fs::File::open(&ctab_path)
+                .with_context(|| format!("failed to open {}", ctab_path.display()))?;
+            let mut ctab_reader = std::io::BufReader::new(ctab_file);
+            ContigTable::load(&mut ctab_reader)
+                .with_context(|| format!("failed to load {}", ctab_path.display()))?
+        };
         info!(
             "  {} contigs, {} entries, entry_width={} bits{}",
             contig_table.num_contigs(),
@@ -262,8 +284,16 @@ impl ReferenceIndex<Dictionary, ContigTable> {
                     "Loading equivalence class table from {}",
                     ectab_path.display()
                 );
-                let ec = EqClassMap::load_file(&ectab_path)
-                    .with_context(|| format!("failed to load {}", ectab_path.display()))?;
+                let ec = if use_mmap {
+                    EqClassMap::load_file(&ectab_path)
+                        .with_context(|| format!("failed to load {}", ectab_path.display()))?
+                } else {
+                    let ectab_file = std::fs::File::open(&ectab_path)
+                        .with_context(|| format!("failed to open {}", ectab_path.display()))?;
+                    let mut ectab_reader = std::io::BufReader::new(ectab_file);
+                    EqClassMap::load(&mut ectab_reader)
+                        .with_context(|| format!("failed to load {}", ectab_path.display()))?
+                };
                 info!(
                     "  {} tiles, {} ECs, {} label entries{}",
                     ec.num_tiles(),
@@ -562,6 +592,15 @@ impl ReferenceIndex<TinyDictionary, TinyContigTable> {
     /// Expects the same companion files as the sshash loader
     /// (`.refinfo`, optional `.ectab`, `.poison`, `.sigs.json`).
     pub fn load_tiny(prefix: &Path, load_ec: bool, load_poison: bool) -> Result<Self> {
+        Self::load_tiny_with_mmap(prefix, load_ec, load_poison, false)
+    }
+
+    pub fn load_tiny_with_mmap(
+        prefix: &Path,
+        load_ec: bool,
+        load_poison: bool,
+        use_mmap: bool,
+    ) -> Result<Self> {
         let paths = resolve_for_load(prefix)?;
 
         let mut checked_exts = vec![TDCT_EXT, TCT_EXT, REFINFO_EXT];
@@ -610,10 +649,17 @@ impl ReferenceIndex<TinyDictionary, TinyContigTable> {
         let ec_table = if load_ec {
             let ectab_path = paths.file(ECTAB_EXT);
             if ectab_path.exists() {
-                Some(
+                let ec = if use_mmap {
                     EqClassMap::load_file(&ectab_path)
-                        .with_context(|| format!("failed to load {}", ectab_path.display()))?,
-                )
+                        .with_context(|| format!("failed to load {}", ectab_path.display()))?
+                } else {
+                    let ectab_file = std::fs::File::open(&ectab_path)
+                        .with_context(|| format!("failed to open {}", ectab_path.display()))?;
+                    let mut ectab_reader = std::io::BufReader::new(ectab_file);
+                    EqClassMap::load(&mut ectab_reader)
+                        .with_context(|| format!("failed to load {}", ectab_path.display()))?
+                };
+                Some(ec)
             } else {
                 None
             }
