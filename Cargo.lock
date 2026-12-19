@@ -119,7 +119,8 @@ dependencies = [
 [[package]]
 name = "antisequence"
 version = "0.1.1"
-source = "git+https://github.com/COMBINE-lab/ANTISEQUENCE.git?branch=dev#79a3766328b2baeb7946edf257f5d50ad6e2e4cb"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6f9f2ff9c6aac005c165d12ba95dbbd4ad761df7d42ed7be34b322c2bd6344d"
 dependencies = [
  "bio",
  "block-aligner",
@@ -248,7 +249,7 @@ dependencies = [
  "enum-map",
  "fxhash",
  "getset",
- "itertools 0.10.5",
+ "itertools 0.15.0",
  "itertools-num",
  "multimap",
  "ndarray",
@@ -592,7 +593,7 @@ version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "faf9468729b8cbcea668e36183cb69d317348c2e08e994829fb56ebfdfbaac34"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2771,8 +2772,9 @@ dependencies = [
 
 [[package]]
 name = "seqproc"
-version = "0.1.1"
-source = "git+https://github.com/COMBINE-lab/seqproc.git?branch=stream-io-api#cbfc0179195e800016d299ef027d13412f75388f"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a07159f4aba7214f4fb0b66663ffa8b6abe3f396626b14e2ef35696d3a97542a"
 dependencies = [
  "antisequence",
  "anyhow",
@@ -2798,7 +2800,8 @@ dependencies = [
 [[package]]
 name = "seqproc-seqspec-import"
 version = "0.1.0"
-source = "git+https://github.com/COMBINE-lab/seqproc.git?branch=stream-io-api#cbfc0179195e800016d299ef027d13412f75388f"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f93d3c89eb5db170eaaa840331d44c1b66a3df46146c9d70a869c6a20fafba44"
 dependencies = [
  "blake3",
  "serde",
