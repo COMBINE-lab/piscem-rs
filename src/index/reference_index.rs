@@ -12,11 +12,12 @@ use std::path::Path;
 use tiny_dict::TinyDictionary;
 use tracing::{info, warn};
 
+use super::checksums::{HashingWriter, IndexChecksums, hash_file, verify_loaded_artifacts};
 use super::contig_table::{ContigTable, ContigTableLike, EntryEncoding, TinyContigTable};
 use super::eq_classes::EqClassMap;
 use super::paths::{
-    CTAB_EXT, DICT_EXT, ECTAB_EXT, IndexLayout, IndexPaths, POISON_EXT, POISON_JSON_EXT,
-    REFINFO_EXT, SIGS_EXT, TCT_EXT, TDCT_EXT,
+    CHECKSUMS_EXT, CTAB_EXT, DICT_EXT, DICT_MPHF_EXT, ECTAB_EXT, IndexLayout, IndexPaths,
+    POISON_EXT, POISON_JSON_EXT, REFINFO_EXT, SIGS_EXT, TCT_EXT, TDCT_EXT,
 };
 use super::poison_table::PoisonTable;
 use super::refinfo::RefInfo;
@@ -202,6 +203,15 @@ impl ReferenceIndex<Dictionary, ContigTable> {
     pub fn load(prefix: &Path, load_ec: bool, load_poison: bool) -> Result<Self> {
         let paths = resolve_for_load(prefix)?;
 
+        let mut checked_exts = vec![DICT_EXT, DICT_MPHF_EXT, CTAB_EXT, REFINFO_EXT];
+        if load_ec {
+            checked_exts.push(ECTAB_EXT);
+        }
+        if load_poison {
+            checked_exts.push(POISON_EXT);
+        }
+        verify_loaded_artifacts(&paths, &checked_exts)?;
+
         // 1. Load SSHash dictionary
         let dict_path = paths.file(DICT_EXT);
         info!("Loading SSHash dictionary from {}", dict_path.display());
@@ -321,62 +331,106 @@ impl ReferenceIndex<Dictionary, ContigTable> {
     /// Save the index to files with the given path prefix.
     pub fn save(&self, prefix: &Path) -> Result<()> {
         let paths = IndexPaths::new(prefix);
-        // 1. Save dictionary
+        let mut checksums = IndexChecksums::new();
+
+        // 1. Save dictionary (writes both `.ssi` and `.ssi.mphf`)
         let dict_path = paths.file(DICT_EXT);
+        let mphf_path = paths.file(DICT_MPHF_EXT);
         info!("Saving SSHash dictionary to {}", dict_path.display());
         self.dict
             .save(&dict_path)
             .map_err(|e| anyhow::anyhow!("failed to save dictionary: {e}"))?;
+        let (dict_cs, mphf_cs) = rayon::join(|| hash_file(&dict_path), || hash_file(&mphf_path));
+        checksums.insert(DICT_EXT, dict_cs?);
+        checksums.insert(DICT_MPHF_EXT, mphf_cs?);
 
-        // 2. Save contig table
+        // 2. Save contig table (hashed inline while writing)
         let ctab_path = paths.file(CTAB_EXT);
         info!("Saving contig table to {}", ctab_path.display());
         let ctab_file = std::fs::File::create(&ctab_path)
             .with_context(|| format!("failed to create {}", ctab_path.display()))?;
-        let mut ctab_writer = std::io::BufWriter::new(ctab_file);
+        let mut ctab_writer = HashingWriter::new(std::io::BufWriter::new(ctab_file));
         self.contig_table
             .save(&mut ctab_writer)
             .with_context(|| format!("failed to save {}", ctab_path.display()))?;
+        checksums.insert(
+            CTAB_EXT,
+            ctab_writer
+                .finish()
+                .with_context(|| format!("failed to flush {}", ctab_path.display()))?,
+        );
 
-        // 3. Save reference info
+        // 3. Save reference info (hashed inline while writing)
         let refinfo_path = paths.file(REFINFO_EXT);
         info!("Saving reference info to {}", refinfo_path.display());
         let refinfo_file = std::fs::File::create(&refinfo_path)
             .with_context(|| format!("failed to create {}", refinfo_path.display()))?;
-        let mut refinfo_writer = std::io::BufWriter::new(refinfo_file);
+        let mut refinfo_writer = HashingWriter::new(std::io::BufWriter::new(refinfo_file));
         self.ref_info
             .save(&mut refinfo_writer)
             .with_context(|| format!("failed to save {}", refinfo_path.display()))?;
+        checksums.insert(
+            REFINFO_EXT,
+            refinfo_writer
+                .finish()
+                .with_context(|| format!("failed to flush {}", refinfo_path.display()))?,
+        );
 
-        // 4. Save EC table if present
+        // 4. Save EC table if present (hashed inline while writing)
         if let Some(ref ec) = self.ec_table {
             let ectab_path = paths.file(ECTAB_EXT);
             info!("Saving equivalence class table to {}", ectab_path.display());
             let ectab_file = std::fs::File::create(&ectab_path)
                 .with_context(|| format!("failed to create {}", ectab_path.display()))?;
-            let mut ectab_writer = std::io::BufWriter::new(ectab_file);
+            let mut ectab_writer = HashingWriter::new(std::io::BufWriter::new(ectab_file));
             ec.save(&mut ectab_writer)
                 .with_context(|| format!("failed to save {}", ectab_path.display()))?;
+            checksums.insert(
+                ECTAB_EXT,
+                ectab_writer
+                    .finish()
+                    .with_context(|| format!("failed to flush {}", ectab_path.display()))?,
+            );
         }
 
-        // 5. Save poison table if present
+        // 5. Save poison table if present (hashed inline while writing)
         if let Some(ref pt) = self.poison_table {
             let poison_path = paths.file(POISON_EXT);
             info!("Saving poison table to {}", poison_path.display());
             let poison_file = std::fs::File::create(&poison_path)
                 .with_context(|| format!("failed to create {}", poison_path.display()))?;
-            let mut poison_writer = std::io::BufWriter::new(poison_file);
+            let mut poison_writer = HashingWriter::new(std::io::BufWriter::new(poison_file));
             pt.save(&mut poison_writer)
                 .with_context(|| format!("failed to save {}", poison_path.display()))?;
+            checksums.insert(
+                POISON_EXT,
+                poison_writer
+                    .finish()
+                    .with_context(|| format!("failed to flush {}", poison_path.display()))?,
+            );
 
             let json_path = paths.file(POISON_JSON_EXT);
             info!("Saving poison stats to {}", json_path.display());
             let json_file = std::fs::File::create(&json_path)
                 .with_context(|| format!("failed to create {}", json_path.display()))?;
-            let mut json_writer = std::io::BufWriter::new(json_file);
+            let mut json_writer = HashingWriter::new(std::io::BufWriter::new(json_file));
             pt.save_stats_json(&mut json_writer)
                 .with_context(|| format!("failed to save {}", json_path.display()))?;
+            checksums.insert(
+                POISON_JSON_EXT,
+                json_writer
+                    .finish()
+                    .with_context(|| format!("failed to flush {}", json_path.display()))?,
+            );
         }
+
+        // 6. Write byte-level artifact checksum manifest
+        let checksums_path = paths.file(CHECKSUMS_EXT);
+        checksums.save(&checksums_path)?;
+        info!(
+            "Saved index checksum manifest to {}",
+            checksums_path.display()
+        );
 
         info!("Index saved to {}", prefix.display());
         Ok(())
@@ -450,6 +504,7 @@ impl ReferenceIndex<Dictionary, ContigTable> {
         tiny_dict
             .save(&tdct_path)
             .map_err(|e| anyhow::anyhow!("failed to save {}: {e}", tdct_path.display()))?;
+        let tdct_cs = hash_file(&tdct_path)?;
 
         let tct_path = paths.file(TCT_EXT);
         info!(
@@ -459,10 +514,18 @@ impl ReferenceIndex<Dictionary, ContigTable> {
         let tiny_ctab = TinyContigTable::from_contig_table(&self.contig_table);
         let tct_file = std::fs::File::create(&tct_path)
             .with_context(|| format!("failed to create {}", tct_path.display()))?;
-        let mut tct_writer = std::io::BufWriter::new(tct_file);
+        let mut tct_writer = HashingWriter::new(std::io::BufWriter::new(tct_file));
         tiny_ctab
             .save(&mut tct_writer)
             .with_context(|| format!("failed to save {}", tct_path.display()))?;
+        let tct_cs = tct_writer
+            .finish()
+            .with_context(|| format!("failed to flush {}", tct_path.display()))?;
+
+        IndexChecksums::upsert_and_save(
+            &paths.file(CHECKSUMS_EXT),
+            [(TDCT_EXT, tdct_cs), (TCT_EXT, tct_cs)],
+        )?;
         Ok(())
     }
 
@@ -500,6 +563,15 @@ impl ReferenceIndex<TinyDictionary, TinyContigTable> {
     /// (`.refinfo`, optional `.ectab`, `.poison`, `.sigs.json`).
     pub fn load_tiny(prefix: &Path, load_ec: bool, load_poison: bool) -> Result<Self> {
         let paths = resolve_for_load(prefix)?;
+
+        let mut checked_exts = vec![TDCT_EXT, TCT_EXT, REFINFO_EXT];
+        if load_ec {
+            checked_exts.push(ECTAB_EXT);
+        }
+        if load_poison {
+            checked_exts.push(POISON_EXT);
+        }
+        verify_loaded_artifacts(&paths, &checked_exts)?;
 
         // 1. TinyDictionary
         let tdct_path = paths.file(TDCT_EXT);

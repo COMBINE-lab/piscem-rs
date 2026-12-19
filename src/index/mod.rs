@@ -1,5 +1,6 @@
 pub mod build;
 pub mod build_poison;
+pub mod checksums;
 pub mod contig_table;
 pub mod eq_classes;
 pub mod formats;

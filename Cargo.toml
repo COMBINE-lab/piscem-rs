@@ -84,6 +84,9 @@ libc = "0.2"
 
 # Fast hashing with deterministic seeding (same version as sshash-rs)
 ahash = "0.8"
+# Hardware-accelerated streaming CRC32 for index artifact integrity manifests
+# (already in the dependency tree via flate2).
+crc32fast = "1.5"
 
 # Data-parallel index-build steps (parsing tilings); already in the tree via
 # sshash-lib.

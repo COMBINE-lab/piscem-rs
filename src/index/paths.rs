@@ -52,6 +52,8 @@ pub const POISON_JSON_EXT: &str = "poison.json";
 /// Reference signatures. piscem-rs only reads this file; the piscem wrapper
 /// writes it when it builds from FASTA.
 pub const SIGS_EXT: &str = "sigs.json";
+/// Byte-level artifact checksum manifest written alongside index artifacts.
+pub const CHECKSUMS_EXT: &str = "checksums.json";
 
 /// Extensions of the files `build` may write for a prefix. The optional ones
 /// ([`ECTAB_EXT`], [`TDCT_EXT`], [`TCT_EXT`]) are present only when enabled;
@@ -64,6 +66,7 @@ pub const BUILD_ARTIFACT_EXTENSIONS: &[&str] = &[
     ECTAB_EXT,
     TDCT_EXT,
     TCT_EXT,
+    CHECKSUMS_EXT,
 ];
 
 /// Extensions of the files `build-poison` writes for a prefix. A poison table
@@ -300,6 +303,14 @@ impl IndexPaths {
     /// Whether both Tiny artifacts (`.tdct` + `.tct`) exist.
     pub fn tiny_artifacts_exist(&self) -> bool {
         self.file(TDCT_EXT).is_file() && self.file(TCT_EXT).is_file()
+    }
+
+    /// Whether poison artifacts live under the same prefix as the core files
+    /// (and therefore the core checksum manifest). Always true for
+    /// [`IndexLayout::Current`]; false for a [`IndexLayout::Legacy`] index that
+    /// uses an appended `<prefix>.poison` table distinct from `<stem>.poison`.
+    pub(crate) fn poison_shares_core_prefix(&self) -> bool {
+        self.poison_prefix == self.core_prefix
     }
 
     /// Log how the prefix was resolved, if it was not used as given: a warning
