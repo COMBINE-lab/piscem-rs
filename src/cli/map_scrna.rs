@@ -18,7 +18,7 @@ use super::DictKind;
 use crate::index::paths::{IndexPaths, TCT_EXT, TDCT_EXT};
 use crate::index::reference_index::ReferenceIndex;
 use crate::io::fastx::{Collection, CollectionType, reader_with_batch_size};
-use crate::io::map_info::{MapInfoParams, write_map_info};
+use crate::io::map_info::{MapInfoParams, SeqprocMapStats, write_map_info};
 use crate::io::rad::{write_rad_header_sc, write_rad_header_sc_multi_bc};
 use crate::io::threads::{MappingStats, OutputInfo};
 use crate::mapping::chain_state::SketchHitInfoChained;
@@ -112,6 +112,105 @@ pub struct MapScrnaArgs {
     /// (hashbrown-backed, faster but higher memory).
     #[arg(long, value_enum, default_value_t = DictKind::Auto)]
     pub dict: DictKind,
+    /// Optional seqproc `.geom` file to preprocess raw reads in memory before mapping.
+    ///
+    /// When set, `seqproc` decodes and transforms the raw FASTQ files into
+    /// synchronized in-memory batches that are consumed directly by mapping
+    /// threads (no intermediate FASTQ files or pipes). `-g/--geometry` then
+    /// describes the transformed reads emitted by `seqproc`.
+    #[arg(long, value_name = "FILE")]
+    pub seqproc_geom: Option<PathBuf>,
+    /// Named resource bindings (`NAME=PATH`) passed to `--seqproc-geom` (repeatable).
+    #[arg(long = "seqproc-bind", value_name = "NAME=PATH")]
+    pub seqproc_binds: Vec<String>,
+}
+
+#[cfg(feature = "seqproc")]
+struct PreparedSeqproc {
+    geom_path: PathBuf,
+    compiled: seqproc::compile::CompiledData,
+    bindings: seqproc::resources::ResourceBindings,
+}
+
+#[cfg(not(feature = "seqproc"))]
+struct PreparedSeqproc;
+
+/// Parse a `NAME=PATH` binding for `--seqproc-bind`.
+#[cfg(any(feature = "seqproc", test))]
+pub(crate) fn parse_seqproc_bind(raw: &str) -> Result<(&str, PathBuf)> {
+    let (name, path) = raw
+        .split_once('=')
+        .ok_or_else(|| anyhow::anyhow!("invalid --seqproc-bind '{raw}': expected NAME=PATH"))?;
+    if name.is_empty() || path.is_empty() {
+        anyhow::bail!("invalid --seqproc-bind '{raw}': both NAME and PATH must be non-empty");
+    }
+    Ok((name, PathBuf::from(path)))
+}
+
+fn prepare_seqproc(args: &MapScrnaArgs) -> Result<Option<PreparedSeqproc>> {
+    if !args.seqproc_binds.is_empty() && args.seqproc_geom.is_none() {
+        anyhow::bail!("--seqproc-bind requires --seqproc-geom");
+    }
+    let Some(geom_path) = &args.seqproc_geom else {
+        return Ok(None);
+    };
+
+    #[cfg(not(feature = "seqproc"))]
+    {
+        let _ = geom_path;
+        anyhow::bail!("--seqproc-geom requires piscem-rs to be built with the `seqproc` feature");
+    }
+
+    #[cfg(feature = "seqproc")]
+    {
+        if args.read1.is_empty() || args.read1.len() != args.read2.len() {
+            anyhow::bail!(
+                "--seqproc-geom requires non-empty paired --read1 and --read2 lists of equal length (got {} and {})",
+                args.read1.len(),
+                args.read2.len()
+            );
+        }
+        let geom_src = std::fs::read_to_string(geom_path).with_context(|| {
+            format!("failed to read --seqproc-geom file {}", geom_path.display())
+        })?;
+        let compiled = seqproc::execute::compile_geom_typed(&geom_src).map_err(|e| {
+            anyhow::anyhow!(
+                "failed to compile --seqproc-geom {}: {e}",
+                geom_path.display()
+            )
+        })?;
+        let input_arity = compiled.geometry.len();
+        if input_arity != 2 {
+            anyhow::bail!(
+                "--seqproc-geom {} expects {} input lanes, but map-sc provides 2 (read1, read2)",
+                geom_path.display(),
+                input_arity
+            );
+        }
+        let output_arity = compiled
+            .transformation
+            .as_ref()
+            .map_or(input_arity, Vec::len);
+        if output_arity != 2 {
+            anyhow::bail!(
+                "--seqproc-geom {} emits {} output lanes, but map-sc requires 2 paired output lanes",
+                geom_path.display(),
+                output_arity
+            );
+        }
+        let mut bindings = seqproc::resources::ResourceBindings::new();
+        for raw in &args.seqproc_binds {
+            let (name, path) = parse_seqproc_bind(raw)?;
+            bindings
+                .insert(name, path)
+                .map_err(|e| anyhow::anyhow!("invalid --seqproc-bind '{raw}': {e}"))?;
+        }
+        Ok(Some(PreparedSeqproc {
+            geom_path: geom_path.clone(),
+            compiled,
+            bindings,
+        }))
+    }
 }
 
 pub fn run(args: MapScrnaArgs) -> Result<()> {
@@ -122,6 +221,10 @@ pub fn run(args: MapScrnaArgs) -> Result<()> {
         "permissive" | "strict" => {}
         other => anyhow::bail!("unknown skipping strategy: {}", other),
     };
+
+    // Validate and compile optional --seqproc-geom before loading the index so
+    // geometry or binding errors fail immediately.
+    let prepared_seqproc = prepare_seqproc(&args)?;
 
     // Parse protocol geometry: try built-in names first, then custom geometry
     let protocol: Box<dyn Protocol> =
@@ -186,7 +289,7 @@ pub fn run(args: MapScrnaArgs) -> Result<()> {
             index.num_refs(),
             load_start.elapsed().as_secs_f64()
         );
-        return run_scrna_with_index(args, &index, start, protocol.as_ref());
+        return run_scrna_with_index(args, &index, start, protocol.as_ref(), prepared_seqproc);
     }
     info!("Loading index from {}", args.index.display());
     let index = ReferenceIndex::load(&args.index, check_ambig, !args.no_poison)?;
@@ -211,10 +314,16 @@ pub fn run(args: MapScrnaArgs) -> Result<()> {
             convert_start.elapsed().as_secs_f64(),
             inline_frac * 100.0,
         );
-        return run_scrna_with_index(args, &tiny_index, start, protocol.as_ref());
+        return run_scrna_with_index(
+            args,
+            &tiny_index,
+            start,
+            protocol.as_ref(),
+            prepared_seqproc,
+        );
     }
 
-    run_scrna_with_index(args, &index, start, protocol.as_ref())
+    run_scrna_with_index(args, &index, start, protocol.as_ref(), prepared_seqproc)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -223,6 +332,7 @@ fn run_scrna_with_index<D, C>(
     index: &ReferenceIndex<D, C>,
     start: Instant,
     protocol: &dyn Protocol,
+    prepared_seqproc: Option<PreparedSeqproc>,
 ) -> Result<()>
 where
     D: KmerDictionary + Sync,
@@ -347,26 +457,64 @@ where
     let index_num_refs = index.num_refs();
     let sig_info_owned = index.ref_sig_info().cloned();
 
-    // Dispatch on K and hit-info type, then run the pipeline via paraseq
-    let outcome = dispatch_on_k!(k, K => {
-        if struct_constraints {
-            run_scrna_pipeline::<K, SketchHitInfoChained, _, _>(
-                &args.read1, &args.read2,
-                &output_info, &stats,
-                index, strat, opts, protocol, bc_len, umi_len,
-                with_position, &read_length_samples,
-                num_threads, decoder_pref, thread_policy, &progress,
-            )?
-        } else {
-            run_scrna_pipeline::<K, SketchHitInfoSimple, _, _>(
-                &args.read1, &args.read2,
-                &output_info, &stats,
-                index, strat, opts, protocol, bc_len, umi_len,
-                with_position, &read_length_samples,
-                num_threads, decoder_pref, thread_policy, &progress,
-            )?
+    // Dispatch on K and hit-info type, then run either the in-memory seqproc
+    // batch pipeline or the direct paraseq FASTQ pipeline.
+    let (outcome, seqproc_stats): (_, Option<SeqprocMapStats>) = if let Some(prepared) =
+        prepared_seqproc
+    {
+        #[cfg(feature = "seqproc")]
+        {
+            dispatch_on_k!(k, K => {
+                if struct_constraints {
+                    let (outcome, sp_stats) = run_scrna_seqproc_pipeline::<K, SketchHitInfoChained, _, _>(
+                        &args.read1, &args.read2,
+                        prepared,
+                        &output_info, &stats,
+                        index, strat, opts, protocol, bc_len, umi_len,
+                        with_position, &read_length_samples,
+                        num_threads, decoder_pref, &progress,
+                    )?;
+                    (outcome, Some(sp_stats))
+                } else {
+                    let (outcome, sp_stats) = run_scrna_seqproc_pipeline::<K, SketchHitInfoSimple, _, _>(
+                        &args.read1, &args.read2,
+                        prepared,
+                        &output_info, &stats,
+                        index, strat, opts, protocol, bc_len, umi_len,
+                        with_position, &read_length_samples,
+                        num_threads, decoder_pref, &progress,
+                    )?;
+                    (outcome, Some(sp_stats))
+                }
+            })
         }
-    });
+        #[cfg(not(feature = "seqproc"))]
+        {
+            let _ = prepared;
+            unreachable!("prepare_seqproc rejects --seqproc-geom when seqproc feature is disabled")
+        }
+    } else {
+        let outcome = dispatch_on_k!(k, K => {
+            if struct_constraints {
+                run_scrna_pipeline::<K, SketchHitInfoChained, _, _>(
+                    &args.read1, &args.read2,
+                    &output_info, &stats,
+                    index, strat, opts, protocol, bc_len, umi_len,
+                    with_position, &read_length_samples,
+                    num_threads, decoder_pref, thread_policy, &progress,
+                )?
+            } else {
+                run_scrna_pipeline::<K, SketchHitInfoSimple, _, _>(
+                    &args.read1, &args.read2,
+                    &output_info, &stats,
+                    index, strat, opts, protocol, bc_len, umi_len,
+                    with_position, &read_length_samples,
+                    num_threads, decoder_pref, thread_policy, &progress,
+                )?
+            }
+        });
+        (outcome, None)
+    };
 
     progress.finish_and_clear();
 
@@ -403,6 +551,21 @@ where
     let elapsed = start.elapsed().as_secs_f64();
     let (num_reads, num_mapped, num_poisoned) = stats.summary();
 
+    if let Some(sp) = seqproc_stats {
+        info!(
+            "seqproc preprocessed {}/{} fragments accepted ({:.1}%), {} rejected, {} parse failures",
+            sp.accepted_fragments,
+            sp.total_fragments,
+            if sp.total_fragments > 0 {
+                sp.accepted_fragments as f64 / sp.total_fragments as f64 * 100.0
+            } else {
+                0.0
+            },
+            sp.rejected_fragments,
+            sp.failed_parsing,
+        );
+    }
+
     info!(
         "Mapped {}/{} reads ({:.1}%), {} poisoned, {:.1}s",
         num_mapped,
@@ -434,6 +597,7 @@ where
         producer_measurement: outcome.producer_measurement.as_ref(),
         consumer_measurement: Some(&outcome.consumer_measurement),
         pipeline_tuning: outcome.tuning.as_ref(),
+        seqproc_stats: seqproc_stats.as_ref(),
         index_path: &args.index,
         k: index_k,
         m: index_m,
@@ -734,6 +898,220 @@ fn scrna_initial_decode_slots(budget: usize) -> usize {
     (budget / 4).clamp(1, budget.saturating_sub(1).max(1))
 }
 
+/// Partition the effective thread budget between in-memory `seqproc`
+/// preprocessing (decompression + geometry matching + barcode correction) and
+/// parallel `ScrnaProcessor` mapping consumers.
+#[cfg(any(feature = "seqproc", test))]
+fn seqproc_thread_split(effective_budget: usize) -> (usize, usize) {
+    let budget = effective_budget.max(1);
+    if budget == 1 {
+        return (1, 1);
+    }
+    let seqproc_threads = budget.div_ceil(3).clamp(1, budget - 1);
+    let map_threads = budget - seqproc_threads;
+    (seqproc_threads, map_threads)
+}
+
+#[cfg(feature = "seqproc")]
+#[allow(clippy::too_many_arguments)]
+fn run_scrna_seqproc_pipeline<
+    const K: usize,
+    S: SketchHitInfo + Send + 'static,
+    D: KmerDictionary + Sync,
+    C: ContigTableLike + Sync,
+>(
+    read1_paths: &[PathBuf],
+    read2_paths: &[PathBuf],
+    prepared: PreparedSeqproc,
+    output: &OutputInfo,
+    stats: &MappingStats,
+    index: &ReferenceIndex<D, C>,
+    strat: SkippingStrategy,
+    opts: MappingOpts,
+    protocol: &dyn Protocol,
+    bc_len: u16,
+    umi_len: u16,
+    with_position: bool,
+    read_length_samples: &Mutex<Vec<u32>>,
+    num_threads: usize,
+    decoder_pref: crate::io::calibrate::DecoderPreference,
+    progress: &indicatif::ProgressBar,
+) -> Result<(crate::io::fastx::PipelineOutcome, SeqprocMapStats)>
+where
+    Kmer<K>: KmerBits,
+{
+    let requested = num_threads.max(1);
+    let usable = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(requested);
+    let effective_budget = requested.min(usable).max(1);
+    let (seqproc_threads, map_threads) = seqproc_thread_split(effective_budget);
+
+    let has_gzip_inputs = read1_paths
+        .iter()
+        .chain(read2_paths.iter())
+        .any(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("gz" | "bgz")));
+    let accelerated_gzip = has_gzip_inputs
+        && seqproc_threads >= 2
+        && !matches!(
+            decoder_pref,
+            crate::io::calibrate::DecoderPreference::Serial
+        );
+    let gzip_input_threads = if accelerated_gzip {
+        (seqproc_threads / 2).max(1)
+    } else {
+        1
+    };
+
+    let mut run_config = seqproc::execute::RunConfig::new("unused").with_input_lanes([
+        seqproc::io_config::InputLane::new(read1_paths.iter().cloned()),
+        seqproc::io_config::InputLane::new(read2_paths.iter().cloned()),
+    ]);
+    run_config.threads = seqproc_threads;
+    run_config.preserve_order = false;
+    run_config.statistics_level = seqproc::execute::StatisticsLevel::Basic;
+    run_config.resource_bindings = prepared.bindings;
+    run_config.geometry_base = prepared
+        .geom_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(PathBuf::from);
+    run_config.accelerated_gzip_input = accelerated_gzip;
+    run_config.gzip_input_threads = gzip_input_threads;
+
+    let plan = crate::io::fastx::ExecutionPlan {
+        requested_budget: requested,
+        effective_budget,
+        map_threads,
+        decode_slots: seqproc_threads,
+        allocation: crate::io::fastx::DecodeAllocation::Serial,
+        requested_decode_slots: None,
+    };
+
+    tracing::info!(
+        requested_budget = plan.requested_budget,
+        effective_budget = plan.effective_budget,
+        seqproc_threads,
+        mapping_threads = map_threads,
+        accelerated_gzip,
+        geom = %prepared.geom_path.display(),
+        "seqproc in-memory batch pipeline plan"
+    );
+
+    let processor = ScrnaProcessor::<K, S, D, C>::new(
+        index,
+        None,
+        output,
+        stats,
+        strat,
+        opts,
+        protocol,
+        bc_len,
+        umi_len,
+        with_position,
+        read_length_samples,
+        progress,
+    );
+
+    let batch_config = seqproc::batch::BatchStreamConfig {
+        capacity: (map_threads * 2).max(4),
+        include_names: false,
+        include_quals: false,
+    };
+
+    let measurement_at_start = stats.measurement_snapshot();
+    let wall_start = std::time::Instant::now();
+
+    let stream = seqproc::execute::start_batch_stream(run_config, prepared.compiled, batch_config)
+        .map_err(|e| anyhow::anyhow!("failed to start seqproc batch stream: {e}"))?;
+
+    let consumer_result: Result<()> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(map_threads);
+        for _ in 0..map_threads {
+            let mut worker = processor.clone();
+            let stream_ref = &stream;
+            handles.push(scope.spawn(move || -> Result<()> {
+                while let Some(batch) = stream_ref.next_batch() {
+                    let pairs = batch.pair_seqs().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "seqproc emitted batch with arity {}, expected 2",
+                            batch.arity()
+                        )
+                    })?;
+                    worker.process_seq_pair_batch(pairs);
+                    worker.finish_batch();
+                    stream_ref.recycle(batch);
+                }
+                worker.finish_thread();
+                Ok(())
+            }));
+        }
+
+        let mut first_err: Option<anyhow::Error> = None;
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    stream.cancel();
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                Err(_) => {
+                    stream.cancel();
+                    if first_err.is_none() {
+                        first_err = Some(anyhow::anyhow!("mapping worker thread panicked"));
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            Err(err)
+        } else {
+            Ok(())
+        }
+    });
+
+    // Always join the background seqproc driver before returning.
+    let seqproc_result = stream.finish();
+    let mapping_elapsed = wall_start.elapsed();
+    let consumer_measurement =
+        stats.log_measurement(measurement_at_start, mapping_elapsed, plan.effective_budget);
+
+    // Prefer surfacing the consumer error when a consumer triggered cancellation.
+    consumer_result?;
+    let report =
+        seqproc_result.map_err(|e| anyhow::anyhow!("seqproc preprocessing failed: {e}"))?;
+
+    let sp_stats = match report.statistics {
+        Some(s) => SeqprocMapStats {
+            total_fragments: s.total_fragments,
+            accepted_fragments: s.accepted_fragments,
+            rejected_fragments: s.rejected_fragments,
+            failed_parsing: s.failed_parsing,
+        },
+        None => SeqprocMapStats {
+            total_fragments: 0,
+            accepted_fragments: 0,
+            rejected_fragments: 0,
+            failed_parsing: 0,
+        },
+    };
+
+    Ok((
+        crate::io::fastx::PipelineOutcome {
+            execution_plan: plan,
+            broker_report: None,
+            broker_failure: None,
+            producer_measurement: None,
+            consumer_measurement,
+            tuning: None,
+            mapping_elapsed_secs: mapping_elapsed.as_secs_f64(),
+        },
+        sp_stats,
+    ))
+}
+
 /// Compute the mode (most frequent value) of a u32 slice.
 fn compute_mode(values: &[u32]) -> u32 {
     let mut counts = std::collections::HashMap::new();
@@ -749,7 +1127,8 @@ fn compute_mode(values: &[u32]) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::scrna_initial_decode_slots;
+    use super::{parse_seqproc_bind, scrna_initial_decode_slots, seqproc_thread_split};
+    use std::path::PathBuf;
 
     #[test]
     fn adaptive_single_cell_opening_tracks_measured_quarter_budget() {
@@ -757,5 +1136,26 @@ mod tests {
         assert_eq!(scrna_initial_decode_slots(8), 2);
         assert_eq!(scrna_initial_decode_slots(32), 8);
         assert_eq!(scrna_initial_decode_slots(64), 16);
+    }
+
+    #[test]
+    fn seqproc_thread_split_respects_budget() {
+        assert_eq!(seqproc_thread_split(1), (1, 1));
+        assert_eq!(seqproc_thread_split(2), (1, 1));
+        assert_eq!(seqproc_thread_split(4), (2, 2));
+        assert_eq!(seqproc_thread_split(8), (3, 5));
+        assert_eq!(seqproc_thread_split(16), (6, 10));
+        assert_eq!(seqproc_thread_split(32), (11, 21));
+    }
+
+    #[test]
+    fn parse_seqproc_bind_validates_format() {
+        assert_eq!(
+            parse_seqproc_bind("bc1=/tmp/a=b.txt").unwrap(),
+            ("bc1", PathBuf::from("/tmp/a=b.txt"))
+        );
+        assert!(parse_seqproc_bind("missing_equals").is_err());
+        assert!(parse_seqproc_bind("=path").is_err());
+        assert!(parse_seqproc_bind("name=").is_err());
     }
 }

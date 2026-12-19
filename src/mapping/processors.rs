@@ -791,62 +791,33 @@ where
             state: None,
         }
     }
-}
 
-impl<const K: usize, S: SketchHitInfo + Send + 'static, D: KmerDictionary, C: ContigTableLike> Clone
-    for ScrnaProcessor<'_, K, S, D, C>
-where
-    Kmer<K>: KmerBits,
-{
-    fn clone(&self) -> Self {
-        Self {
-            index: self.index,
-            end_cache: self.end_cache,
-            output: self.output,
-            stats: self.stats,
-            progress: self.progress,
-            strat: self.strat,
-            opts: self.opts,
-            protocol: self.protocol,
-            bc_len: self.bc_len,
-            umi_len: self.umi_len,
-            normalization_plan: self.normalization_plan.clone(),
-            with_position: self.with_position,
-            read_length_samples: self.read_length_samples,
-            state: None,
-        }
-    }
-}
-
-// Safety: all shared fields are `Copy` references; `state` is always `None` at clone time.
-unsafe impl<
-    const K: usize,
-    S: SketchHitInfo + Send + 'static,
-    D: KmerDictionary,
-    C: ContigTableLike,
-> Send for ScrnaProcessor<'_, K, S, D, C>
-where
-    Kmer<K>: KmerBits,
-{
-}
-
-impl<
-    'a,
-    'r,
-    const K: usize,
-    S: SketchHitInfo + Send + 'static,
-    D: KmerDictionary + 'a,
-    C: ContigTableLike + 'a,
-> PairedParallelProcessor<paraseq::fastx::RefRecord<'r>> for ScrnaProcessor<'a, K, S, D, C>
-where
-    Kmer<K>: KmerBits,
-{
-    fn process_record_pair_batch(
+    /// Process a batch of paired `(R1, R2)` raw nucleotide sequences directly.
+    ///
+    /// Shared by the `paraseq` FASTQ reader path and the in-memory `seqproc`
+    /// batch stream path so both execute the exact same extraction, mapping,
+    /// RAD-writing, and unmapped-barcode accounting code.
+    #[cfg(feature = "seqproc")]
+    pub(crate) fn process_seq_pair_batch<'s>(
         &mut self,
-        record_pairs: impl Iterator<
-            Item = (paraseq::fastx::RefRecord<'r>, paraseq::fastx::RefRecord<'r>),
-        >,
-    ) -> paraseq::Result<()> {
+        seq_pairs: impl Iterator<Item = (&'s [u8], &'s [u8])>,
+    ) {
+        self.process_pair_batch_with(seq_pairs, |&(r1, r2)| {
+            (
+                std::borrow::Cow::Borrowed(r1),
+                std::borrow::Cow::Borrowed(r2),
+            )
+        });
+    }
+
+    fn process_pair_batch_with<T>(
+        &mut self,
+        pairs: impl Iterator<Item = T>,
+        mut seqs_of: impl for<'p> FnMut(
+            &'p T,
+        )
+            -> (std::borrow::Cow<'p, [u8]>, std::borrow::Cow<'p, [u8]>),
+    ) {
         let callback_started = std::time::Instant::now();
         let mut busy = self.stats.busy.timer();
         let index = self.index;
@@ -895,13 +866,12 @@ where
         // See the note on the other batch loops: published within the batch,
         // not at its end.
         let mut batch_reads: u64 = 0;
-        for (rec1, rec2) in record_pairs {
+        for pair in pairs {
             s.local_reads += 1;
             batch_reads += 1;
             busy.tick();
 
-            let r1 = rec1.seq();
-            let r2 = rec2.seq();
+            let (r1, r2) = seqs_of(&pair);
 
             // Extract all sequences (barcodes, UMI, bio reads) in one call.
             let seqs = protocol.extract(&r1, &r2);
@@ -1149,20 +1119,21 @@ where
             }
         }
         self.progress.inc(batch_reads);
-        Ok(())
     }
 
-    fn on_batch_complete(&mut self) -> paraseq::Result<()> {
+    /// Flush the current RAD chunk if it has reached chunk capacity.
+    pub(crate) fn finish_batch(&mut self) {
         let started = std::time::Instant::now();
         let output = self.output;
         if let Some(st) = &mut self.state {
             st.common.maybe_flush_chunk(output);
         }
         self.stats.components.add_output_flush(started.elapsed());
-        Ok(())
     }
 
-    fn on_thread_complete(&mut self) -> paraseq::Result<()> {
+    /// Finalize this worker's RAD chunk, stats, read-length samples, and
+    /// unmapped barcode counts before the thread exits.
+    pub(crate) fn finish_thread(&mut self) {
         let started = std::time::Instant::now();
         let output = self.output;
         let stats = self.stats;
@@ -1185,6 +1156,74 @@ where
             }
         }
         self.stats.components.add_output_flush(started.elapsed());
+    }
+}
+
+impl<const K: usize, S: SketchHitInfo + Send + 'static, D: KmerDictionary, C: ContigTableLike> Clone
+    for ScrnaProcessor<'_, K, S, D, C>
+where
+    Kmer<K>: KmerBits,
+{
+    fn clone(&self) -> Self {
+        Self {
+            index: self.index,
+            end_cache: self.end_cache,
+            output: self.output,
+            stats: self.stats,
+            progress: self.progress,
+            strat: self.strat,
+            opts: self.opts,
+            protocol: self.protocol,
+            bc_len: self.bc_len,
+            umi_len: self.umi_len,
+            normalization_plan: self.normalization_plan.clone(),
+            with_position: self.with_position,
+            read_length_samples: self.read_length_samples,
+            state: None,
+        }
+    }
+}
+
+// Safety: all shared fields are `Copy` references; `state` is always `None` at clone time.
+unsafe impl<
+    const K: usize,
+    S: SketchHitInfo + Send + 'static,
+    D: KmerDictionary,
+    C: ContigTableLike,
+> Send for ScrnaProcessor<'_, K, S, D, C>
+where
+    Kmer<K>: KmerBits,
+{
+}
+
+impl<
+    'a,
+    'r,
+    const K: usize,
+    S: SketchHitInfo + Send + 'static,
+    D: KmerDictionary + 'a,
+    C: ContigTableLike + 'a,
+> PairedParallelProcessor<paraseq::fastx::RefRecord<'r>> for ScrnaProcessor<'a, K, S, D, C>
+where
+    Kmer<K>: KmerBits,
+{
+    fn process_record_pair_batch(
+        &mut self,
+        record_pairs: impl Iterator<
+            Item = (paraseq::fastx::RefRecord<'r>, paraseq::fastx::RefRecord<'r>),
+        >,
+    ) -> paraseq::Result<()> {
+        self.process_pair_batch_with(record_pairs, |(rec1, rec2)| (rec1.seq(), rec2.seq()));
+        Ok(())
+    }
+
+    fn on_batch_complete(&mut self) -> paraseq::Result<()> {
+        self.finish_batch();
+        Ok(())
+    }
+
+    fn on_thread_complete(&mut self) -> paraseq::Result<()> {
+        self.finish_thread();
         Ok(())
     }
 }

@@ -348,6 +348,7 @@ where
         producer_measurement: outcome.producer_measurement.as_ref(),
         consumer_measurement: Some(&outcome.consumer_measurement),
         pipeline_tuning: outcome.tuning.as_ref(),
+        seqproc_stats: None,
         index_path: &args.index,
         k: index_k,
         m: index_m,
