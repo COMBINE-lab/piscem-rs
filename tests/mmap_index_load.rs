@@ -172,6 +172,71 @@ fn bench_real_index_mmap_vs_owned() {
         assert_eq!(a, b, "tile {t} EC mismatch");
     }
 
+    // Random-query throughput check (1,000,000 queries) comparing owned vs mmap.
+    const NQ: usize = 1_000_000;
+    let n_ctgs = ctab_owned.num_contigs() as u64;
+    let n_tiles = ec_owned.num_tiles() as u64;
+    let mut ctg_queries = Vec::with_capacity(NQ);
+    let mut tile_queries = Vec::with_capacity(NQ);
+    let mut rng = 0x1234_5678_9abc_def0u64;
+    for _ in 0..NQ {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ctg_queries.push((rng >> 16) % n_ctgs);
+        tile_queries.push((rng >> 20) % n_tiles);
+    }
+
+    // Warm + steady-state 1M random lookups (run twice so pass 1 measures
+    // first-touch minor page faults and pass 2 measures steady-state throughput).
+    for pass in 1..=2 {
+        let q0 = Instant::now();
+        let mut sum_own = 0u64;
+        for &c in &ctg_queries {
+            for e in ctab_owned.contig_entries(c).iter() {
+                sum_own = sum_own.wrapping_add(e);
+            }
+        }
+        let dt_q_ctab_own = q0.elapsed();
+
+        let q1 = Instant::now();
+        let mut sum_map = 0u64;
+        for &c in &ctg_queries {
+            for e in ctab_mmap.contig_entries(c).iter() {
+                sum_map = sum_map.wrapping_add(e);
+            }
+        }
+        let dt_q_ctab_map = q1.elapsed();
+        assert_eq!(sum_own, sum_map);
+
+        let q2 = Instant::now();
+        let mut ec_own_sum = 0u64;
+        for &t in &tile_queries {
+            for e in ec_owned.entries_for_tile(t).iter() {
+                ec_own_sum = ec_own_sum.wrapping_add(e);
+            }
+        }
+        let dt_q_ec_own = q2.elapsed();
+
+        let q3 = Instant::now();
+        let mut ec_map_sum = 0u64;
+        for &t in &tile_queries {
+            for e in ec_mmap.entries_for_tile(t).iter() {
+                ec_map_sum = ec_map_sum.wrapping_add(e);
+            }
+        }
+        let dt_q_ec_map = q3.elapsed();
+        assert_eq!(ec_own_sum, ec_map_sum);
+
+        println!(
+            "pass {pass} | ctab 1M queries: owned={:.1}ms vs mmap={:.1}ms | ectab 1M queries: owned={:.1}ms vs mmap={:.1}ms",
+            dt_q_ctab_own.as_secs_f64() * 1e3,
+            dt_q_ctab_map.as_secs_f64() * 1e3,
+            dt_q_ec_own.as_secs_f64() * 1e3,
+            dt_q_ec_map.as_secs_f64() * 1e3,
+        );
+    }
+
     println!(
         "ctab ({:.2} GB): owned={:.1}ms vs mmap={:.3}ms ({:.0}x faster, is_mmap={})",
         ctab_owned.size_bytes() as f64 / 1e9,

@@ -499,7 +499,11 @@ impl ContigTable {
         let file = std::fs::File::open(path)
             .with_context(|| format!("failed to open {}", path.display()))?;
         let mmap = match unsafe { Mmap::map(&file) } {
-            Ok(m) => m,
+            Ok(m) => {
+                #[cfg(unix)]
+                let _ = m.advise(memmap2::Advice::Random);
+                m
+            }
             Err(_) => {
                 let mut reader = std::io::BufReader::new(file);
                 return Self::load(&mut reader);
