@@ -357,7 +357,7 @@ fn parse_unmapped_bc_counts(path: &Path) -> BTreeMap<u64, u64> {
     let body = &bytes[3..];
     assert_eq!(body.len() % 12, 0);
     let mut counts = BTreeMap::new();
-    for entry in body.chunks_exact(12) {
+    for entry in body.as_chunks::<12>().0 {
         let bc = u64::from_le_bytes(entry[0..8].try_into().unwrap());
         let cnt = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as u64;
         *counts.entry(bc).or_insert(0) += cnt;
@@ -394,6 +394,7 @@ fn make_map_args(
         struct_constraints: false,
         quiet: true,
         dict: DictKind::Sshash,
+        mmap: false,
         seqproc_geom,
         seqproc_binds,
     }
