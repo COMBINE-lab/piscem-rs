@@ -18,13 +18,14 @@
 //! This corresponds to the C++ `basic_contig_table` class.
 
 use anyhow::{Context, Result, bail};
-use epserde::deser::Deserialize;
+use epserde::deser::{DeserInner, Deserialize, SliceWithPos, check_header};
 use epserde::ser::Serialize;
 use mem_dbg::{MemSize, SizeFlags};
+use memmap2::Mmap;
 use std::io::{Read, Write};
+use std::path::Path;
 use sux::bits::bit_field_vec::BitFieldVec;
 use sux::dict::elias_fano::{EfSeq, EliasFanoBuilder};
-use value_traits::slices::SliceByValue;
 use value_traits::slices::SliceByValueMut;
 
 // ---------------------------------------------------------------------------
@@ -133,7 +134,9 @@ pub(crate) fn ceil_log2(n: u64) -> u64 {
 #[derive(Clone)]
 pub enum ContigSpan<'a> {
     Packed {
-        entries: &'a BitFieldVec,
+        words: &'a [usize],
+        width: usize,
+        mask: u64,
         start: usize,
         len: usize,
     },
@@ -145,8 +148,20 @@ impl<'a> ContigSpan<'a> {
     /// Construct a `Packed` span (the common [`ContigTable`] case).
     #[inline]
     pub(crate) fn packed(entries: &'a BitFieldVec, start: usize, len: usize) -> Self {
+        Self::packed_slice(entries.as_slice(), entries.bit_width(), start, len)
+    }
+
+    #[inline]
+    pub(crate) fn packed_slice(words: &'a [usize], width: usize, start: usize, len: usize) -> Self {
+        let mask = if width >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << width) - 1
+        };
         ContigSpan::Packed {
-            entries,
+            words,
+            width,
+            mask,
             start,
             len,
         }
@@ -177,12 +192,18 @@ impl<'a> ContigSpan<'a> {
     pub fn get(&self, i: usize) -> u64 {
         match self {
             ContigSpan::Packed {
-                entries,
+                words,
+                width,
+                mask,
                 start,
                 len,
             } => {
                 debug_assert!(i < *len);
-                entries.index_value(*start + i) as u64
+                if *width == 0 {
+                    0
+                } else {
+                    packed_entry_at(words, (*start + i) * *width, *mask)
+                }
             }
             ContigSpan::Inline(v) => {
                 debug_assert_eq!(i, 0);
@@ -196,23 +217,18 @@ impl<'a> ContigSpan<'a> {
     pub fn iter(&self) -> ContigSpanIter<'a> {
         match *self {
             ContigSpan::Packed {
-                entries,
+                words,
+                width,
+                mask,
                 start,
                 len,
-            } => {
-                let width = entries.bit_width();
-                ContigSpanIter::Packed {
-                    words: entries.as_slice(),
-                    bit: start * width,
-                    width,
-                    mask: if width >= 64 {
-                        u64::MAX
-                    } else {
-                        (1u64 << width) - 1
-                    },
-                    remaining: len,
-                }
-            }
+            } => ContigSpanIter::Packed {
+                words,
+                bit: start * width,
+                width,
+                mask,
+                remaining: len,
+            },
             ContigSpan::Inline(v) => ContigSpanIter::Inline(Some(v)),
             ContigSpan::Flat(s) => ContigSpanIter::Flat(s.iter()),
         }
@@ -247,7 +263,7 @@ pub enum ContigSpanIter<'a> {
 /// with shifts rather than branching on whether the value straddles: with
 /// entry widths that are not a power of two that branch is unpredictable.
 #[inline(always)]
-fn packed_entry_at(words: &[usize], pos: usize, mask: u64) -> u64 {
+pub(crate) fn packed_entry_at(words: &[usize], pos: usize, mask: u64) -> u64 {
     let w = pos / 64;
     let off = (pos % 64) as u32;
     let lo = (words[w] as u64) >> off;
@@ -304,6 +320,36 @@ impl ExactSizeIterator for ContigSpanIter<'_> {}
 // ContigTable
 // ---------------------------------------------------------------------------
 
+type EfSeqEps<'a> = <EfSeq as DeserInner>::DeserType<'a>;
+type BitFieldVecEps<'a> = <BitFieldVec as DeserInner>::DeserType<'a>;
+
+/// Zero-copy ε-serde views backed directly by a read-only `Mmap`.
+///
+/// Field declaration order is load-bearing: `ctg_offsets` and `ctg_entries`
+/// borrow into `_mmap` and must therefore be dropped before `_mmap`.
+struct MmapContigTable {
+    ctg_offsets: EfSeqEps<'static>,
+    ctg_entries: BitFieldVecEps<'static>,
+    _mmap: Mmap,
+}
+
+// SAFETY: `Mmap` is immutable and `Send + Sync`, and the borrowed `epserde`
+// views only hold shared `&[usize]` references into `_mmap`.
+unsafe impl Send for MmapContigTable {}
+unsafe impl Sync for MmapContigTable {}
+
+enum ContigTableBacking {
+    Owned {
+        /// Elias-Fano encoded cumulative offsets into `ctg_entries`.
+        /// Length = num_contigs + 1. The entries for contig `i` span
+        /// `[ctg_offsets[i], ctg_offsets[i+1])`.
+        ctg_offsets: EfSeq,
+        /// Bit-packed entry vector. Each entry is `ref_len_bits + num_ref_bits + 1` bits.
+        ctg_entries: BitFieldVec,
+    },
+    Mmap(MmapContigTable),
+}
+
 /// The inverted tiling index: unitig → packed reference occurrences.
 ///
 /// Corresponds to the C++ `basic_contig_table`.
@@ -312,24 +358,31 @@ pub struct ContigTable {
     ref_len_bits: u64,
     /// Number of bits used to encode reference IDs.
     num_ref_bits: u64,
-    /// Elias-Fano encoded cumulative offsets into `ctg_entries`.
-    /// Length = num_contigs + 1. The entries for contig `i` span
-    /// `[ctg_offsets[i], ctg_offsets[i+1])`.
-    ctg_offsets: EfSeq,
-    /// Bit-packed entry vector. Each entry is `ref_len_bits + num_ref_bits + 1` bits.
-    ctg_entries: BitFieldVec,
+    backing: ContigTableBacking,
 }
 
 impl ContigTable {
+    /// Whether this contig table is backed by a zero-copy memory map.
+    #[inline]
+    pub fn is_mmap(&self) -> bool {
+        matches!(self.backing, ContigTableBacking::Mmap(_))
+    }
+
     /// Number of contigs (unitigs) in the table.
     pub fn num_contigs(&self) -> usize {
-        let n = self.ctg_offsets.len();
+        let n = match &self.backing {
+            ContigTableBacking::Owned { ctg_offsets, .. } => ctg_offsets.len(),
+            ContigTableBacking::Mmap(m) => m.ctg_offsets.len(),
+        };
         if n == 0 { 0 } else { n - 1 }
     }
 
     /// Total number of occurrence entries across all contigs.
     pub fn num_entries(&self) -> usize {
-        self.ctg_entries.len()
+        match &self.backing {
+            ContigTableBacking::Owned { ctg_entries, .. } => ctg_entries.len(),
+            ContigTableBacking::Mmap(m) => m.ctg_entries.len(),
+        }
     }
 
     /// The `EntryEncoding` parameters for this table.
@@ -353,20 +406,46 @@ impl ContigTable {
     /// Use `EntryEncoding` to decode each entry.
     #[inline]
     pub fn contig_entries(&self, contig_id: u64) -> ContigSpan<'_> {
-        // Adjacent offsets: one select, then the next one of the high bits
-        // (two `get_unchecked` calls would each do a full select).
-        let mut it = self.ctg_offsets.iter_from(contig_id as usize);
-        let start = it.next().unwrap();
-        let end = it.next().unwrap();
-        ContigSpan::packed(&self.ctg_entries, start, end - start)
+        match &self.backing {
+            ContigTableBacking::Owned {
+                ctg_offsets,
+                ctg_entries,
+            } => {
+                // Adjacent offsets: one select, then the next one of the high bits
+                // (two `get_unchecked` calls would each do a full select).
+                let mut it = ctg_offsets.iter_from(contig_id as usize);
+                let start = it.next().unwrap();
+                let end = it.next().unwrap();
+                ContigSpan::packed(ctg_entries, start, end - start)
+            }
+            ContigTableBacking::Mmap(m) => {
+                let mut it = m.ctg_offsets.iter_from(contig_id as usize);
+                let start = it.next().unwrap();
+                let end = it.next().unwrap();
+                ContigSpan::packed_slice(
+                    m.ctg_entries.as_slice(),
+                    m.ctg_entries.bit_width(),
+                    start,
+                    end - start,
+                )
+            }
+        }
     }
 
     /// Approximate size in bytes of the in-memory representation.
     pub fn size_bytes(&self) -> usize {
-        let ef_bytes = self.ctg_offsets.mem_size(SizeFlags::default());
-        let entries_bits = self.ctg_entries.len() * self.ctg_entries.bit_width();
-        let entries_bytes = entries_bits.div_ceil(8);
-        ef_bytes + entries_bytes + std::mem::size_of::<Self>()
+        match &self.backing {
+            ContigTableBacking::Owned {
+                ctg_offsets,
+                ctg_entries,
+            } => {
+                let ef_bytes = ctg_offsets.mem_size(SizeFlags::default());
+                let entries_bits = ctg_entries.len() * ctg_entries.bit_width();
+                let entries_bytes = entries_bits.div_ceil(8);
+                ef_bytes + entries_bytes + std::mem::size_of::<Self>()
+            }
+            ContigTableBacking::Mmap(m) => m._mmap.len() + std::mem::size_of::<Self>(),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -384,22 +463,100 @@ impl ContigTable {
     /// [ctg_entries: epserde BitFieldVec binary]
     /// ```
     pub fn save<W: Write>(&self, writer: &mut W) -> Result<()> {
-        writer.write_all(CONTIG_TABLE_MAGIC)?;
-        writer.write_all(&self.ref_len_bits.to_le_bytes())?;
-        writer.write_all(&self.num_ref_bits.to_le_bytes())?;
-        unsafe {
-            self.ctg_offsets
-                .serialize(writer)
-                .map_err(std::io::Error::other)
-                .context("failed to serialize contig offsets")?;
+        match &self.backing {
+            ContigTableBacking::Owned {
+                ctg_offsets,
+                ctg_entries,
+            } => {
+                writer.write_all(CONTIG_TABLE_MAGIC)?;
+                writer.write_all(&self.ref_len_bits.to_le_bytes())?;
+                writer.write_all(&self.num_ref_bits.to_le_bytes())?;
+                unsafe {
+                    ctg_offsets
+                        .serialize(writer)
+                        .map_err(std::io::Error::other)
+                        .context("failed to serialize contig offsets")?;
+                }
+                unsafe {
+                    ctg_entries
+                        .serialize(writer)
+                        .map_err(std::io::Error::other)
+                        .context("failed to serialize contig entries")?;
+                }
+                Ok(())
+            }
+            ContigTableBacking::Mmap(m) => {
+                writer.write_all(&m._mmap)?;
+                Ok(())
+            }
         }
-        unsafe {
-            self.ctg_entries
-                .serialize(writer)
-                .map_err(std::io::Error::other)
-                .context("failed to serialize contig entries")?;
+    }
+
+    /// Load a contig table from a file path using zero-copy `epserde` memory
+    /// mapping (`PCTAB04`), falling back to owned deserialization if the file
+    /// cannot be memory-mapped or has an unaligned internal boundary.
+    pub fn load_file(path: &Path) -> Result<Self> {
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("failed to open {}", path.display()))?;
+        let mmap = match unsafe { Mmap::map(&file) } {
+            Ok(m) => m,
+            Err(_) => {
+                let mut reader = std::io::BufReader::new(file);
+                return Self::load(&mut reader);
+            }
+        };
+        if mmap.len() < 24 {
+            bail!(
+                "contig table {} is truncated ({} bytes)",
+                path.display(),
+                mmap.len()
+            );
         }
-        Ok(())
+        let magic: [u8; 8] = mmap[0..8].try_into().unwrap();
+        super::check_table_magic("contig table", &magic, CONTIG_TABLE_MAGIC)?;
+        let ref_len_bits = u64::from_le_bytes(mmap[8..16].try_into().unwrap());
+        let num_ref_bits = u64::from_le_bytes(mmap[16..24].try_into().unwrap());
+
+        // SAFETY: The `Mmap` handle stays alive inside `MmapContigTable` and
+        // its virtual address is fixed until drop, after the views drop.
+        let payload: &'static [u8] =
+            unsafe { std::slice::from_raw_parts(mmap.as_ptr().add(24), mmap.len() - 24) };
+        let parsed: epserde::deser::Result<(EfSeqEps<'static>, BitFieldVecEps<'static>)> = unsafe {
+            let mut b1 = SliceWithPos::new(payload);
+            check_header::<EfSeq<usize>>(&mut b1).and_then(|()| {
+                let offsets = <EfSeq<usize>>::_deser_eps_inner(&mut b1)?;
+                let mut b2 = SliceWithPos::new(b1.data());
+                check_header::<BitFieldVec<Vec<usize>>>(&mut b2)?;
+                let entries = <BitFieldVec<Vec<usize>>>::_deser_eps_inner(&mut b2)?;
+                Ok((offsets, entries))
+            })
+        };
+
+        match parsed {
+            Ok((ctg_offsets, ctg_entries)) => {
+                #[cfg(unix)]
+                let _ = mmap.advise(memmap2::Advice::Random);
+                Ok(Self {
+                    ref_len_bits,
+                    num_ref_bits,
+                    backing: ContigTableBacking::Mmap(MmapContigTable {
+                        ctg_offsets,
+                        ctg_entries,
+                        _mmap: mmap,
+                    }),
+                })
+            }
+            Err(epserde::deser::Error::AlignmentError) => {
+                tracing::debug!(
+                    "contig table {} has unaligned epserde section; falling back to owned load",
+                    path.display()
+                );
+                let mut slice: &[u8] = &mmap;
+                Self::load(&mut slice)
+            }
+            Err(e) => Err(std::io::Error::other(e))
+                .with_context(|| format!("failed to mmap-load contig table {}", path.display())),
+        }
     }
 
     /// Deserialize a contig table from a reader.
@@ -428,8 +585,10 @@ impl ContigTable {
         Ok(Self {
             ref_len_bits,
             num_ref_bits,
-            ctg_offsets,
-            ctg_entries,
+            backing: ContigTableBacking::Owned {
+                ctg_offsets,
+                ctg_entries,
+            },
         })
     }
 }
@@ -617,8 +776,10 @@ impl ContigTableBuilder {
         ContigTable {
             ref_len_bits: self.encoding.ref_len_bits,
             num_ref_bits: self.encoding.num_ref_bits,
-            ctg_offsets,
-            ctg_entries,
+            backing: ContigTableBacking::Owned {
+                ctg_offsets,
+                ctg_entries,
+            },
         }
     }
 }
@@ -707,8 +868,10 @@ impl ContigTableDirectBuilder {
         ContigTable {
             ref_len_bits: self.encoding.ref_len_bits,
             num_ref_bits: self.encoding.num_ref_bits,
-            ctg_offsets: self.ctg_offsets,
-            ctg_entries: self.ctg_entries,
+            backing: ContigTableBacking::Owned {
+                ctg_offsets: self.ctg_offsets,
+                ctg_entries: self.ctg_entries,
+            },
         }
     }
 }

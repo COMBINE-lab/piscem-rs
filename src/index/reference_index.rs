@@ -223,19 +223,21 @@ impl ReferenceIndex<Dictionary, ContigTable> {
         })?;
         info!("  k={}, {} strings", dict.k(), dict.num_strings());
 
-        // 2. Load contig table
+        // 2. Load contig table (zero-copy epserde mmap)
         let ctab_path = paths.file(CTAB_EXT);
         info!("Loading contig table from {}", ctab_path.display());
-        let ctab_file = std::fs::File::open(&ctab_path)
-            .with_context(|| format!("failed to open {}", ctab_path.display()))?;
-        let mut ctab_reader = std::io::BufReader::new(ctab_file);
-        let contig_table = ContigTable::load(&mut ctab_reader)
+        let contig_table = ContigTable::load_file(&ctab_path)
             .with_context(|| format!("failed to load {}", ctab_path.display()))?;
         info!(
-            "  {} contigs, {} entries, entry_width={} bits",
+            "  {} contigs, {} entries, entry_width={} bits{}",
             contig_table.num_contigs(),
             contig_table.num_entries(),
             contig_table.ref_len_bits() + contig_table.num_ref_bits() + 1,
+            if contig_table.is_mmap() {
+                " (mmap)"
+            } else {
+                ""
+            },
         );
 
         // 3. Load reference info
@@ -260,16 +262,14 @@ impl ReferenceIndex<Dictionary, ContigTable> {
                     "Loading equivalence class table from {}",
                     ectab_path.display()
                 );
-                let ectab_file = std::fs::File::open(&ectab_path)
-                    .with_context(|| format!("failed to open {}", ectab_path.display()))?;
-                let mut ectab_reader = std::io::BufReader::new(ectab_file);
-                let ec = EqClassMap::load(&mut ectab_reader)
+                let ec = EqClassMap::load_file(&ectab_path)
                     .with_context(|| format!("failed to load {}", ectab_path.display()))?;
                 info!(
-                    "  {} tiles, {} ECs, {} label entries",
+                    "  {} tiles, {} ECs, {} label entries{}",
                     ec.num_tiles(),
                     ec.num_ecs(),
                     ec.num_label_entries(),
+                    if ec.is_mmap() { " (mmap)" } else { "" },
                 );
                 Some(ec)
             } else {
@@ -610,11 +610,8 @@ impl ReferenceIndex<TinyDictionary, TinyContigTable> {
         let ec_table = if load_ec {
             let ectab_path = paths.file(ECTAB_EXT);
             if ectab_path.exists() {
-                let ectab_file = std::fs::File::open(&ectab_path)
-                    .with_context(|| format!("failed to open {}", ectab_path.display()))?;
-                let mut ectab_reader = std::io::BufReader::new(ectab_file);
                 Some(
-                    EqClassMap::load(&mut ectab_reader)
+                    EqClassMap::load_file(&ectab_path)
                         .with_context(|| format!("failed to load {}", ectab_path.display()))?,
                 )
             } else {

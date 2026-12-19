@@ -117,6 +117,7 @@ indicatif = "0.18"
 # Succinct data structures (same versions as sshash-rs)
 sux = { version = "0.15.4", default-features = false, features = ["epserde", "rayon"] }
 epserde = "0.13.2"
+memmap2 = { workspace = true }
 value-traits = "0.3"
 mem_dbg = "0.4.1"
 
