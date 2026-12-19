@@ -37,7 +37,9 @@ pub fn run(args: StatsArgs) -> Result<()> {
     let prefix = Path::new(&args.index);
 
     // Load the full index (including EC table and poison table if present).
-    let index = ReferenceIndex::load(prefix, true, true)
+    // `stats` only inspects metadata and walks contig offsets once, so mmap
+    // avoids allocating multi-GB private heap copies for a short-lived query.
+    let index = ReferenceIndex::load_with_mmap(prefix, true, true, true)
         .with_context(|| format!("failed to load index at {}", prefix.display()))?;
 
     let dict = index.dict();

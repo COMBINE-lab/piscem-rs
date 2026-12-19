@@ -17,18 +17,20 @@
 //!
 //! This corresponds to the C++ `equivalence_class_map` class.
 
-use anyhow::{Context, Result};
-use epserde::deser::Deserialize;
+use anyhow::{Context, Result, bail};
+use epserde::deser::{DeserInner, Deserialize, SliceWithPos, check_header};
 use epserde::ser::Serialize;
 use hashbrown::HashTable;
 use mem_dbg::{MemSize, SizeFlags};
+use memmap2::Mmap;
 use std::io::{Read, Write};
+use std::path::Path;
 use sux::bits::bit_field_vec::BitFieldVec;
 use sux::dict::elias_fano::{EfSeq, EliasFanoBuilder};
 use sux::traits::IndexedSeq;
 use value_traits::slices::{SliceByValue, SliceByValueMut};
 
-use super::contig_table::ceil_log2;
+use super::contig_table::{ceil_log2, packed_entry_at};
 
 // ---------------------------------------------------------------------------
 // Orientation
@@ -77,12 +79,30 @@ impl Orientation {
 /// Corresponds to the C++ `sshash::util::ec_span`.
 #[derive(Clone)]
 pub struct EcSpan<'a> {
-    entries: &'a BitFieldVec,
+    words: &'a [usize],
+    width: usize,
+    mask: u64,
     start: usize,
     len: usize,
 }
 
 impl<'a> EcSpan<'a> {
+    #[inline]
+    fn from_slice(words: &'a [usize], width: usize, start: usize, len: usize) -> Self {
+        let mask = if width >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << width) - 1
+        };
+        Self {
+            words,
+            width,
+            mask,
+            start,
+            len,
+        }
+    }
+
     /// Number of label entries in this equivalence class.
     #[inline]
     pub fn len(&self) -> usize {
@@ -99,15 +119,21 @@ impl<'a> EcSpan<'a> {
     #[inline]
     pub fn get(&self, i: usize) -> u64 {
         debug_assert!(i < self.len);
-        self.entries.index_value(self.start + i) as u64
+        if self.width == 0 {
+            0
+        } else {
+            packed_entry_at(self.words, (self.start + i) * self.width, self.mask)
+        }
     }
 
     /// Iterate over the raw packed entries.
     pub fn iter(&self) -> EcSpanIter<'a> {
         EcSpanIter {
-            entries: self.entries,
-            pos: self.start,
-            end: self.start + self.len,
+            words: self.words,
+            bit: self.start * self.width,
+            width: self.width,
+            mask: self.mask,
+            remaining: self.len,
         }
     }
 }
@@ -135,9 +161,11 @@ impl<'a> IntoIterator for &'a EcSpan<'a> {
 
 /// Iterator over packed entries in an EC span.
 pub struct EcSpanIter<'a> {
-    entries: &'a BitFieldVec,
-    pos: usize,
-    end: usize,
+    words: &'a [usize],
+    bit: usize,
+    width: usize,
+    mask: u64,
+    remaining: usize,
 }
 
 impl Iterator for EcSpanIter<'_> {
@@ -145,9 +173,14 @@ impl Iterator for EcSpanIter<'_> {
 
     #[inline]
     fn next(&mut self) -> Option<u64> {
-        if self.pos < self.end {
-            let v = self.entries.index_value(self.pos) as u64;
-            self.pos += 1;
+        if self.remaining > 0 {
+            let v = if self.width == 0 {
+                0
+            } else {
+                packed_entry_at(self.words, self.bit, self.mask)
+            };
+            self.bit += self.width;
+            self.remaining -= 1;
             Some(v)
         } else {
             None
@@ -156,8 +189,7 @@ impl Iterator for EcSpanIter<'_> {
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.end - self.pos;
-        (remaining, Some(remaining))
+        (self.remaining, Some(self.remaining))
     }
 }
 
@@ -167,6 +199,38 @@ impl ExactSizeIterator for EcSpanIter<'_> {}
 // EqClassMap
 // ---------------------------------------------------------------------------
 
+type EfSeqEps<'a> = <EfSeq as DeserInner>::DeserType<'a>;
+type BitFieldVecEps<'a> = <BitFieldVec as DeserInner>::DeserType<'a>;
+
+/// Zero-copy ε-serde views backed directly by a read-only `Mmap`.
+///
+/// Field declaration order is load-bearing: views borrow into `_mmap` and must
+/// be dropped before `_mmap`.
+struct MmapEqClassMap {
+    tile_ec_ids: BitFieldVecEps<'static>,
+    label_list_offsets: EfSeqEps<'static>,
+    label_entries: BitFieldVecEps<'static>,
+    _mmap: Mmap,
+}
+
+// SAFETY: `Mmap` is immutable and `Send + Sync`, and the borrowed `epserde`
+// views only hold shared `&[usize]` references into `_mmap`.
+unsafe impl Send for MmapEqClassMap {}
+unsafe impl Sync for MmapEqClassMap {}
+
+enum EqClassMapBacking {
+    Owned {
+        /// Maps tile (contig) ID → equivalence class ID.
+        tile_ec_ids: BitFieldVec,
+        /// Elias-Fano encoded cumulative offsets into `label_entries`.
+        /// Length = num_ecs + 1.
+        label_list_offsets: EfSeq,
+        /// Packed label entries: `(transcript_id << 2) | orientation_bits`.
+        label_entries: BitFieldVec,
+    },
+    Mmap(MmapEqClassMap),
+}
+
 /// Equivalence class map: tile → EC → label entries.
 ///
 /// Maps each tile (contig/unitig) to an equivalence class, and each
@@ -174,47 +238,82 @@ impl ExactSizeIterator for EcSpanIter<'_> {}
 ///
 /// Corresponds to the C++ `equivalence_class_map`.
 pub struct EqClassMap {
-    /// Maps tile (contig) ID → equivalence class ID.
-    tile_ec_ids: BitFieldVec,
-    /// Elias-Fano encoded cumulative offsets into `label_entries`.
-    /// Length = num_ecs + 1.
-    label_list_offsets: EfSeq,
-    /// Packed label entries: `(transcript_id << 2) | orientation_bits`.
-    label_entries: BitFieldVec,
+    backing: EqClassMapBacking,
 }
 
 impl EqClassMap {
+    /// Whether this equivalence class map is backed by a zero-copy memory map.
+    #[inline]
+    pub fn is_mmap(&self) -> bool {
+        matches!(self.backing, EqClassMapBacking::Mmap(_))
+    }
+
     /// Number of tiles (contigs) in the map.
     pub fn num_tiles(&self) -> usize {
-        self.tile_ec_ids.len()
+        match &self.backing {
+            EqClassMapBacking::Owned { tile_ec_ids, .. } => tile_ec_ids.len(),
+            EqClassMapBacking::Mmap(m) => m.tile_ec_ids.len(),
+        }
     }
 
     /// Number of distinct equivalence classes.
     pub fn num_ecs(&self) -> usize {
-        let n = self.label_list_offsets.len();
+        let n = match &self.backing {
+            EqClassMapBacking::Owned {
+                label_list_offsets, ..
+            } => label_list_offsets.len(),
+            EqClassMapBacking::Mmap(m) => m.label_list_offsets.len(),
+        };
         if n == 0 { 0 } else { n - 1 }
     }
 
     /// Total number of label entries across all ECs.
     pub fn num_label_entries(&self) -> usize {
-        self.label_entries.len()
+        match &self.backing {
+            EqClassMapBacking::Owned { label_entries, .. } => label_entries.len(),
+            EqClassMapBacking::Mmap(m) => m.label_entries.len(),
+        }
     }
 
     /// Get the equivalence class ID for a given tile.
     #[inline]
     pub fn ec_for_tile(&self, tile_id: u64) -> u64 {
-        self.tile_ec_ids.index_value(tile_id as usize) as u64
+        match &self.backing {
+            EqClassMapBacking::Owned { tile_ec_ids, .. } => {
+                tile_ec_ids.index_value(tile_id as usize) as u64
+            }
+            EqClassMapBacking::Mmap(m) => m.tile_ec_ids.index_value(tile_id as usize) as u64,
+        }
     }
 
     /// Get the label entries for a given equivalence class.
     #[inline]
     pub fn entries_for_ec(&self, ec_id: u64) -> EcSpan<'_> {
-        let start = unsafe { self.label_list_offsets.get_unchecked(ec_id as usize) };
-        let end = unsafe { self.label_list_offsets.get_unchecked(ec_id as usize + 1) };
-        EcSpan {
-            entries: &self.label_entries,
-            start,
-            len: end - start,
+        match &self.backing {
+            EqClassMapBacking::Owned {
+                label_list_offsets,
+                label_entries,
+                ..
+            } => {
+                let start = unsafe { label_list_offsets.get_unchecked(ec_id as usize) };
+                let end = unsafe { label_list_offsets.get_unchecked(ec_id as usize + 1) };
+                EcSpan::from_slice(
+                    label_entries.as_slice(),
+                    label_entries.bit_width(),
+                    start,
+                    end - start,
+                )
+            }
+            EqClassMapBacking::Mmap(m) => {
+                let start = unsafe { m.label_list_offsets.get_unchecked(ec_id as usize) };
+                let end = unsafe { m.label_list_offsets.get_unchecked(ec_id as usize + 1) };
+                EcSpan::from_slice(
+                    m.label_entries.as_slice(),
+                    m.label_entries.bit_width(),
+                    start,
+                    end - start,
+                )
+            }
         }
     }
 
@@ -228,12 +327,21 @@ impl EqClassMap {
 
     /// Approximate size in bytes of the in-memory representation.
     pub fn size_bytes(&self) -> usize {
-        let tile_bits = self.tile_ec_ids.len() * self.tile_ec_ids.bit_width();
-        let tile_bytes = tile_bits.div_ceil(8);
-        let ef_bytes = self.label_list_offsets.mem_size(SizeFlags::default());
-        let label_bits = self.label_entries.len() * self.label_entries.bit_width();
-        let label_bytes = label_bits.div_ceil(8);
-        tile_bytes + ef_bytes + label_bytes + std::mem::size_of::<Self>()
+        match &self.backing {
+            EqClassMapBacking::Owned {
+                tile_ec_ids,
+                label_list_offsets,
+                label_entries,
+            } => {
+                let tile_bits = tile_ec_ids.len() * tile_ec_ids.bit_width();
+                let tile_bytes = tile_bits.div_ceil(8);
+                let ef_bytes = label_list_offsets.mem_size(SizeFlags::default());
+                let label_bits = label_entries.len() * label_entries.bit_width();
+                let label_bytes = label_bits.div_ceil(8);
+                tile_bytes + ef_bytes + label_bytes + std::mem::size_of::<Self>()
+            }
+            EqClassMapBacking::Mmap(m) => m._mmap.len() + std::mem::size_of::<Self>(),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -250,26 +358,114 @@ impl EqClassMap {
     /// [label_entries: epserde BitFieldVec binary]
     /// ```
     pub fn save<W: Write>(&self, writer: &mut W) -> Result<()> {
-        writer.write_all(EC_TABLE_MAGIC)?;
-        unsafe {
-            self.tile_ec_ids
-                .serialize(writer)
-                .map_err(std::io::Error::other)
-                .context("failed to serialize tile_ec_ids")?;
+        match &self.backing {
+            EqClassMapBacking::Owned {
+                tile_ec_ids,
+                label_list_offsets,
+                label_entries,
+            } => {
+                writer.write_all(EC_TABLE_MAGIC)?;
+                unsafe {
+                    tile_ec_ids
+                        .serialize(writer)
+                        .map_err(std::io::Error::other)
+                        .context("failed to serialize tile_ec_ids")?;
+                }
+                unsafe {
+                    label_list_offsets
+                        .serialize(writer)
+                        .map_err(std::io::Error::other)
+                        .context("failed to serialize label_list_offsets")?;
+                }
+                unsafe {
+                    label_entries
+                        .serialize(writer)
+                        .map_err(std::io::Error::other)
+                        .context("failed to serialize label_entries")?;
+                }
+                Ok(())
+            }
+            EqClassMapBacking::Mmap(m) => {
+                writer.write_all(&m._mmap)?;
+                Ok(())
+            }
         }
-        unsafe {
-            self.label_list_offsets
-                .serialize(writer)
-                .map_err(std::io::Error::other)
-                .context("failed to serialize label_list_offsets")?;
+    }
+
+    /// Load an equivalence class map from a file path using zero-copy `epserde`
+    /// memory mapping (`PECTB04`), falling back to owned deserialization if the
+    /// file cannot be memory-mapped or has an unaligned internal boundary.
+    pub fn load_file(path: &Path) -> Result<Self> {
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("failed to open {}", path.display()))?;
+        let mmap = match unsafe { Mmap::map(&file) } {
+            Ok(m) => {
+                #[cfg(unix)]
+                let _ = m.advise(memmap2::Advice::Random);
+                m
+            }
+            Err(_) => {
+                let mut reader = std::io::BufReader::new(file);
+                return Self::load(&mut reader);
+            }
+        };
+        if mmap.len() < 8 {
+            bail!(
+                "EC table {} is truncated ({} bytes)",
+                path.display(),
+                mmap.len()
+            );
         }
-        unsafe {
-            self.label_entries
-                .serialize(writer)
-                .map_err(std::io::Error::other)
-                .context("failed to serialize label_entries")?;
+        let magic: [u8; 8] = mmap[0..8].try_into().unwrap();
+        super::check_table_magic("EC table", &magic, EC_TABLE_MAGIC)?;
+
+        // SAFETY: `mmap` stays alive inside `MmapEqClassMap` at a fixed virtual
+        // address and is dropped after the borrowed views.
+        let payload: &'static [u8] =
+            unsafe { std::slice::from_raw_parts(mmap.as_ptr().add(8), mmap.len() - 8) };
+        type EcEps = (
+            BitFieldVecEps<'static>,
+            EfSeqEps<'static>,
+            BitFieldVecEps<'static>,
+        );
+        let parsed: epserde::deser::Result<EcEps> = unsafe {
+            let mut b1 = SliceWithPos::new(payload);
+            check_header::<BitFieldVec<Vec<usize>>>(&mut b1).and_then(|()| {
+                let tile_ec_ids = <BitFieldVec<Vec<usize>>>::_deser_eps_inner(&mut b1)?;
+                let mut b2 = SliceWithPos::new(b1.data());
+                check_header::<EfSeq<usize>>(&mut b2)?;
+                let label_list_offsets = <EfSeq<usize>>::_deser_eps_inner(&mut b2)?;
+                let mut b3 = SliceWithPos::new(b2.data());
+                check_header::<BitFieldVec<Vec<usize>>>(&mut b3)?;
+                let label_entries = <BitFieldVec<Vec<usize>>>::_deser_eps_inner(&mut b3)?;
+                Ok((tile_ec_ids, label_list_offsets, label_entries))
+            })
+        };
+
+        match parsed {
+            Ok((tile_ec_ids, label_list_offsets, label_entries)) => {
+                #[cfg(unix)]
+                let _ = mmap.advise(memmap2::Advice::Random);
+                Ok(Self {
+                    backing: EqClassMapBacking::Mmap(MmapEqClassMap {
+                        tile_ec_ids,
+                        label_list_offsets,
+                        label_entries,
+                        _mmap: mmap,
+                    }),
+                })
+            }
+            Err(epserde::deser::Error::AlignmentError) => {
+                tracing::debug!(
+                    "EC table {} has unaligned epserde section; falling back to owned load",
+                    path.display()
+                );
+                let mut slice: &[u8] = &mmap;
+                Self::load(&mut slice)
+            }
+            Err(e) => Err(std::io::Error::other(e))
+                .with_context(|| format!("failed to mmap-load EC table {}", path.display())),
         }
-        Ok(())
     }
 
     /// Deserialize an equivalence class map from a reader.
@@ -299,9 +495,11 @@ impl EqClassMap {
         };
 
         Ok(Self {
-            tile_ec_ids,
-            label_list_offsets,
-            label_entries,
+            backing: EqClassMapBacking::Owned {
+                tile_ec_ids,
+                label_list_offsets,
+                label_entries,
+            },
         })
     }
 }
@@ -510,9 +708,11 @@ impl EqClassMapBuilder {
         let label_list_offsets = ef_builder.build_with_seq();
 
         EqClassMap {
-            tile_ec_ids,
-            label_list_offsets,
-            label_entries,
+            backing: EqClassMapBacking::Owned {
+                tile_ec_ids,
+                label_list_offsets,
+                label_entries,
+            },
         }
     }
 }

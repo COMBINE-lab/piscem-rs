@@ -112,6 +112,16 @@ pub struct MapScrnaArgs {
     /// (hashbrown-backed, faster but higher memory).
     #[arg(long, value_enum, default_value_t = DictKind::Auto)]
     pub dict: DictKind,
+    /// Memory-map `.ctab` and `.ectab` index tables via zero-copy epserde mmap
+    /// instead of loading owned copies into private heap memory.
+    ///
+    /// Cuts startup latency and allows concurrent `piscem` processes to share
+    /// physical index pages, at a small (~4-6%) steady-state random-lookup
+    /// tradeoff compared to owned heap memory (which benefits from 2 MiB
+    /// transparent huge pages). Leave unset (default) for highest single-process
+    /// mapping throughput.
+    #[arg(long)]
+    pub mmap: bool,
 }
 
 pub fn run(args: MapScrnaArgs) -> Result<()> {
@@ -179,7 +189,9 @@ pub fn run(args: MapScrnaArgs) -> Result<()> {
         let index = crate::index::reference_index::ReferenceIndex::<
             tiny_dict::TinyDictionary,
             crate::index::contig_table::TinyContigTable,
-        >::load_tiny(&args.index, check_ambig, !args.no_poison)?;
+        >::load_tiny_with_mmap(
+            &args.index, check_ambig, !args.no_poison, args.mmap
+        )?;
         info!(
             "Index loaded: k={}, {} refs ({:.2}s)",
             index.k(),
@@ -189,7 +201,8 @@ pub fn run(args: MapScrnaArgs) -> Result<()> {
         return run_scrna_with_index(args, &index, start, protocol.as_ref());
     }
     info!("Loading index from {}", args.index.display());
-    let index = ReferenceIndex::load(&args.index, check_ambig, !args.no_poison)?;
+    let index =
+        ReferenceIndex::load_with_mmap(&args.index, check_ambig, !args.no_poison, args.mmap)?;
     info!(
         "Index loaded: k={}, {} refs ({:.2}s)",
         index.k(),

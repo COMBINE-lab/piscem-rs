@@ -44,6 +44,14 @@ piscem-rs map-scrna -i index_prefix -1 reads_1.fq.gz -2 reads_2.fq.gz -o output_
 piscem-rs map-scatac -i index_prefix -1 R1.fq.gz -b barcode.fq.gz -2 R2.fq.gz -o output_dir -t 16
 ```
 
+Pass `--mmap` to `map-bulk`, `map-scrna`, or `map-scatac` to memory-map the
+contig (`.ctab`) and equivalence class (`.ectab`) tables via zero-copy `epserde`
+mmap instead of loading owned copies into private heap memory. This cuts index
+load time and shares physical index pages across concurrent `piscem-rs`
+processes (at a small ~4–6% steady-state lookup tradeoff vs owned heap memory,
+which benefits from 2 MiB transparent huge pages). Leave `--mmap` unset
+(default) for fastest single-process mapping throughput.
+
 ## Building from source
 
 Requires Rust 1.85+.

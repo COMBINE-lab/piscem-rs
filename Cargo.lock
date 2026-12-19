@@ -1687,6 +1687,7 @@ dependencies = [
  "libc",
  "libradicl",
  "mem_dbg",
+ "memmap2",
  "mimalloc",
  "niffler",
  "paraseq",

@@ -238,6 +238,16 @@ pub struct MapScatacArgs {
     /// (hashbrown-backed, faster but higher memory).
     #[arg(long, value_enum, default_value_t = DictKind::Auto)]
     pub dict: DictKind,
+    /// Memory-map `.ctab` and `.ectab` index tables via zero-copy epserde mmap
+    /// instead of loading owned copies into private heap memory.
+    ///
+    /// Cuts startup latency and allows concurrent `piscem` processes to share
+    /// physical index pages, at a small (~4-6%) steady-state random-lookup
+    /// tradeoff compared to owned heap memory (which benefits from 2 MiB
+    /// transparent huge pages). Leave unset (default) for highest single-process
+    /// mapping throughput.
+    #[arg(long)]
+    pub mmap: bool,
 }
 
 pub fn run(args: MapScatacArgs) -> Result<()> {
@@ -266,7 +276,12 @@ pub fn run(args: MapScatacArgs) -> Result<()> {
         let index = crate::index::reference_index::ReferenceIndex::<
             tiny_dict::TinyDictionary,
             crate::index::contig_table::TinyContigTable,
-        >::load_tiny(&args.index, args.check_ambig_hits, !args.no_poison)?;
+        >::load_tiny_with_mmap(
+            &args.index,
+            args.check_ambig_hits,
+            !args.no_poison,
+            args.mmap,
+        )?;
         info!(
             "Index loaded: k={}, {} refs ({:.2}s)",
             index.k(),
@@ -276,7 +291,12 @@ pub fn run(args: MapScatacArgs) -> Result<()> {
         return run_scatac_with_index(args, &index, start, is_paired);
     }
     info!("Loading index from {}", args.index.display());
-    let index = ReferenceIndex::load(&args.index, args.check_ambig_hits, !args.no_poison)?;
+    let index = ReferenceIndex::load_with_mmap(
+        &args.index,
+        args.check_ambig_hits,
+        !args.no_poison,
+        args.mmap,
+    )?;
     info!(
         "Index loaded: k={}, {} refs ({:.2}s)",
         index.k(),
