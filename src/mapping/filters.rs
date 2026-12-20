@@ -82,11 +82,7 @@ fn is_low_complexity(kmer: u64, k: u32) -> bool {
     // Suffix check: last (k - k/2) reading-order chars all identical.
     // These occupy the lower bit positions; the left shift discards upper bits.
     let m_suffix = k - k / 2;
-    if (xor_val << (2 * m_suffix)) == 0 {
-        return true;
-    }
-
-    false
+    (xor_val << (2 * m_suffix)) == 0
 }
 
 /// Iterator over canonical k-mers in a byte sequence: the original scan's

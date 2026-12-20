@@ -325,9 +325,9 @@ impl<'a> ReadKmerIter<'a> {
             let start = self.pos as usize;
             let end = (start + self.k).min(self.read.len());
             let mut last_inv = self.last_invalid;
-            for i in start..end {
-                if !is_valid_base(self.read[i]) {
-                    last_inv = i as i32;
+            for (offset, &base) in self.read[start..end].iter().enumerate() {
+                if !is_valid_base(base) {
+                    last_inv = (start + offset) as i32;
                 }
             }
             self.last_invalid = last_inv;
