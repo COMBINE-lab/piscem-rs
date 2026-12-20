@@ -367,19 +367,19 @@ impl EqClassMap {
                 writer.write_all(EC_TABLE_MAGIC)?;
                 unsafe {
                     tile_ec_ids
-                        .serialize(writer)
+                        .serialize_unchecked(writer)
                         .map_err(std::io::Error::other)
                         .context("failed to serialize tile_ec_ids")?;
                 }
                 unsafe {
                     label_list_offsets
-                        .serialize(writer)
+                        .serialize_unchecked(writer)
                         .map_err(std::io::Error::other)
                         .context("failed to serialize label_list_offsets")?;
                 }
                 unsafe {
                     label_entries
-                        .serialize(writer)
+                        .serialize_unchecked(writer)
                         .map_err(std::io::Error::other)
                         .context("failed to serialize label_entries")?;
                 }
@@ -477,19 +477,19 @@ impl EqClassMap {
         super::check_table_magic("EC table", &magic, EC_TABLE_MAGIC)?;
 
         let tile_ec_ids = unsafe {
-            BitFieldVec::deserialize_full(reader)
+            BitFieldVec::deserialize_full_unchecked(reader)
                 .map_err(std::io::Error::other)
                 .context("failed to deserialize tile_ec_ids")?
         };
 
         let label_list_offsets = unsafe {
-            EfSeq::deserialize_full(reader)
+            EfSeq::deserialize_full_unchecked(reader)
                 .map_err(std::io::Error::other)
                 .context("failed to deserialize label_list_offsets")?
         };
 
         let label_entries = unsafe {
-            BitFieldVec::deserialize_full(reader)
+            BitFieldVec::deserialize_full_unchecked(reader)
                 .map_err(std::io::Error::other)
                 .context("failed to deserialize label_entries")?
         };

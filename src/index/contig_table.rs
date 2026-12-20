@@ -473,13 +473,13 @@ impl ContigTable {
                 writer.write_all(&self.num_ref_bits.to_le_bytes())?;
                 unsafe {
                     ctg_offsets
-                        .serialize(writer)
+                        .serialize_unchecked(writer)
                         .map_err(std::io::Error::other)
                         .context("failed to serialize contig offsets")?;
                 }
                 unsafe {
                     ctg_entries
-                        .serialize(writer)
+                        .serialize_unchecked(writer)
                         .map_err(std::io::Error::other)
                         .context("failed to serialize contig entries")?;
                 }
@@ -575,13 +575,13 @@ impl ContigTable {
         let num_ref_bits = read_u64_le(reader).context("failed to read num_ref_bits")?;
 
         let ctg_offsets = unsafe {
-            EfSeq::deserialize_full(reader)
+            EfSeq::deserialize_full_unchecked(reader)
                 .map_err(std::io::Error::other)
                 .context("failed to deserialize contig offsets")?
         };
 
         let ctg_entries = unsafe {
-            BitFieldVec::deserialize_full(reader)
+            BitFieldVec::deserialize_full_unchecked(reader)
                 .map_err(std::io::Error::other)
                 .context("failed to deserialize contig entries")?
         };

@@ -47,7 +47,7 @@ fn run_test(n: usize, max_val: u64) {
     // Serialize to measure size
     let mut buf = Vec::new();
     unsafe {
-        ef.serialize(&mut buf).unwrap();
+        ef.serialize_unchecked(&mut buf).unwrap();
     }
 
     let mem_size = ef.mem_size(SizeFlags::default());

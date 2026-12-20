@@ -1,0 +1,156 @@
+name: Publish to crates.io
+
+on:
+  push:
+    tags:
+      - "piscem-rs-v[0-9]+.[0-9]+.[0-9]+*"
+      - "seq_geom_parser-v[0-9]+.[0-9]+.[0-9]+*"
+  workflow_dispatch:
+    inputs:
+      crate:
+        description: "Crate to publish"
+        type: choice
+        options:
+          - piscem-rs
+          - seq_geom_parser
+        default: piscem-rs
+      dry_run:
+        description: "Run packaging and dry-run checks without publishing to crates.io"
+        type: boolean
+        default: true
+
+concurrency:
+  group: piscem-rs-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.repository_owner == 'COMBINE-lab'
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_NET_RETRY: 10
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: piscem-rs-publish
+
+      - name: Determine target crate and verify tag alignment
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            case "${GITHUB_REF_NAME}" in
+              piscem-rs-v*)
+                crate="piscem-rs"
+                manifest="Cargo.toml"
+                tag_ver="${GITHUB_REF_NAME#piscem-rs-v}"
+                ;;
+              seq_geom_parser-v*)
+                crate="seq_geom_parser"
+                manifest="crates/seq_geom_parser/Cargo.toml"
+                tag_ver="${GITHUB_REF_NAME#seq_geom_parser-v}"
+                ;;
+              *)
+                echo "::error::Unsupported tag format: ${GITHUB_REF_NAME}"
+                exit 1
+                ;;
+            esac
+          else
+            crate="${{ inputs.crate }}"
+            if [[ "${crate}" == "piscem-rs" ]]; then
+              manifest="Cargo.toml"
+            else
+              manifest="crates/seq_geom_parser/Cargo.toml"
+            fi
+            tag_ver=""
+          fi
+
+          pkg_ver="$(cargo metadata --no-deps --format-version 1 | jq -r --arg name "$crate" '.packages[] | select(.name == $name) | .version')"
+          if [[ -z "${pkg_ver}" ]]; then
+            echo "::error::Could not determine version for crate ${crate}"
+            exit 1
+          fi
+
+          if [[ -n "${tag_ver}" && "${tag_ver}" != "${pkg_ver}" ]]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match ${crate} Cargo.toml version ${pkg_ver} (expected ${crate}-v${pkg_ver})"
+            exit 1
+          fi
+
+          echo "crate=${crate}" >> "$GITHUB_OUTPUT"
+          echo "manifest=${manifest}" >> "$GITHUB_OUTPUT"
+          echo "version=${pkg_ver}" >> "$GITHUB_OUTPUT"
+          echo "Target crate: ${crate} ${pkg_ver}"
+
+      - name: Assert no git dependencies in manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest="${{ steps.meta.outputs.manifest }}"
+          if grep -Eq '^\s*[^#].*\bgit\s*=' "${manifest}"; then
+            echo "::error::${manifest} contains a git dependency; cannot publish to crates.io"
+            exit 1
+          fi
+
+      - name: Verify formatting, clippy, and tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          if [[ "${{ steps.meta.outputs.crate }}" == "piscem-rs" ]]; then
+            cargo clippy --locked -p piscem-rs --no-default-features -- -D warnings
+            cargo clippy --locked -p piscem-rs --features "rapidgzip,seqproc" --all-targets -- -D warnings
+            cargo test --locked -p piscem-rs --features "rapidgzip,seqproc"
+          else
+            cargo clippy --locked -p seq_geom_parser --all-targets -- -D warnings
+            cargo test --locked -p seq_geom_parser
+          fi
+
+      - name: Check crates.io publication status
+        id: crates_io
+        shell: bash
+        run: |
+          set -euo pipefail
+          crate="${{ steps.meta.outputs.crate }}"
+          ver="${{ steps.meta.outputs.version }}"
+          status="$(curl -s -o /dev/null -w '%{http_code}' -A 'COMBINE-lab-piscem-rs-release-workflow' "https://crates.io/api/v1/crates/${crate}/${ver}")"
+          if [[ "${status}" == "200" ]]; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "${crate} ${ver} is already published on crates.io."
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Dry-run package crate
+        run: |
+          crate="${{ steps.meta.outputs.crate }}"
+          cargo package -p "${crate}" --locked --list >/dev/null
+          cargo publish -p "${crate}" --dry-run --locked
+
+      - name: Publish crate to crates.io
+        if: >-
+          steps.crates_io.outputs.published != 'true' &&
+          (github.event_name != 'workflow_dispatch' || inputs.dry_run != true)
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${CARGO_REGISTRY_TOKEN:-}" ]]; then
+            echo "::error::CRATES_IO_TOKEN secret is not configured in this repository/organization"
+            exit 1
+          fi
+          crate="${{ steps.meta.outputs.crate }}"
+          cargo publish -p "${crate}" --locked

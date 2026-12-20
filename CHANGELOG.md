@@ -3,6 +3,52 @@
 Notable changes to `piscem-rs`. Versions follow [Semantic Versioning](https://semver.org);
 pre-1.0, a minor bump may carry breaking changes.
 
+## [0.14.0] — 2026-12-19
+
+### Added
+
+- **Native in-memory `seqproc` batch preprocessing pipeline** (`--features seqproc`, #29):
+  `map-scrna` accepts optional `--seqproc-geom <FILE>` and repeatable
+  `--seqproc-bind <NAME=PATH>` arguments, streaming synchronized in-memory
+  read batches from `seqproc` 0.2.0 directly into mapping threads without
+  temporary FASTQ files or FIFOs. Direct geometries without `--seqproc-geom`
+  continue to take the unchanged native FASTQ path with zero overhead.
+- **Opt-in zero-copy `mmap` index loading** (`--mmap`, #31): `ContigTable` and
+  `EqClassMap` can now be mapped directly from disk via `epserde` with
+  `MADV_RANDOM`, sharing read-only index pages across concurrent mapping
+  processes and cutting index load time. Owned loading remains the default
+  for maximum single-process steady-state throughput.
+  *Attribution: zero-copy memory-mapped index loading was inspired by
+  [VERNIER](https://github.com/openevidence/vernier) (Alexander Tarashansky,
+  OpenEvidence).*
+- **Streaming CRC32 index artifact checksum manifests** (#30): index builds
+  write a CRC32 checksum manifest alongside index artifacts and index loading
+  verifies artifact integrity on open.
+- **Automated crates.io publishing workflow** (`.github/workflows/publish.yaml`)
+  triggered on `piscem-rs-v*` and `seq_geom_parser-v*` tags.
+
+### Changed
+
+- **Breaking API change:** `MapScrnaArgs`, `MapBulkArgs`, and `MapAtacArgs`
+  gained `pub mmap: bool` (and `MapScrnaArgs` gained `pub seqproc_geom` and
+  `pub seqproc_binds` under `--features seqproc`).
+- Enabled `rapidgzip-core/sirocco` inside the `rapidgzip` feature so
+  unseeded inflate paths use the pure-Rust `sirocco` backend unified with
+  serial gzip decoding.
+
+### Dependencies
+
+- Bump `rapidgzip-core` 0.3.1 → 0.3.2 (1.3x–2.2x faster speculative parallel
+  DEFLATE pipeline, lower peak RSS, 16 MiB compressed-payload floor, and
+  `sirocco` backend support).
+- Bump `sirocco` 0.3.1 → 0.4.2 (unified single copy with `rapidgzip-core`).
+- Bump `sshash-lib` and `tiny-dict` 0.8.2 → 0.8.3 (fixes `u32` string-count
+  truncation in `encode_sequences_parallel`).
+- Bump `paraseq` 0.6.3 → 0.6.5, `sux` 0.15.4 → 0.15.7, `epserde` 0.13.2 →
+  0.13.4, and `crc32fast` 1.5.5 → 1.5.6; add optional `seqproc` 0.2.0.
+
+Existing indexes remain readable without rebuilding.
+
 ## [0.13.0] — 2026-11-19
 
 ### Changed

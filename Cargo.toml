@@ -11,9 +11,9 @@ license-file = "LICENSE"
 repository = "https://github.com/COMBINE-lab/piscem-rs"
 
 [workspace.dependencies]
-sshash-lib = { version = "0.8.2" }
-tiny-dict = { version = "0.8.2" }
-sux = { version = "0.15.4", default-features = false, features = ["epserde", "rayon"] }
+sshash-lib = { version = "0.8.3" }
+tiny-dict = { version = "0.8.3" }
+sux = { version = "0.15.7", default-features = false, features = ["epserde", "rayon"] }
 anyhow = "1.0"
 thiserror = "2.0"
 clap = { version = "4.5", features = ["derive"] }
@@ -27,7 +27,7 @@ cpu-time = "1.0.0"
 
 [package]
 name = "piscem-rs"
-version = "0.13.0"
+version = "0.14.0"
 edition = "2024"
 rust-version = "1.91"
 license = "BSD-3-Clause"
@@ -56,7 +56,7 @@ default = ["mimalloc"]
 parity-test = ["dep:libradicl"]
 # Parallel gzip decoding via the pure-Rust COMBINE-lab/rapidgzip-rust.
 # No C++ toolchain required. See RESULTS.md.
-rapidgzip = ["dep:rapidgzip-core", "rapidgzip-core/busy-time-accounting"]
+rapidgzip = ["dep:rapidgzip-core", "rapidgzip-core/busy-time-accounting", "rapidgzip-core/sirocco"]
 rapidgzip-cpu-accounting = ["rapidgzip", "rapidgzip-core/cpu-accounting"]
 # Compatibility alias retained for the local sampled-versus-exact validation
 # harness. Exact event-time accounting is part of the normal `rapidgzip`
@@ -73,8 +73,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sshash-lib = "0.8.2"
-tiny-dict = "0.8.2"
+sshash-lib = { workspace = true }
+tiny-dict = { workspace = true }
 # Total physical memory, portably. Paired with getrlimit and cgroup reads in
 # `index::mem_budget`, which cover the limits `sysinfo` cannot see.
 # Held at 0.36: `sux` -> `dsi-progress-logger` pins `sysinfo = "0.36.1"`, which
@@ -109,7 +109,7 @@ crossbeam = "0.8"
 # records, replacing our temporary fork. Its resizable ThreadPool supports
 # the mapping/decompression broker. Piscem opens/decompresses inputs itself,
 # so paraseq needs none of its optional input features.
-paraseq = { version = "0.6.3", default-features = false }
+paraseq = { version = "0.6.5", default-features = false }
 # Keep all existing compression formats. 3.0.2 uses patched zstd 0.14 and
 # liblzma 0.4, which now matches sshash-lib's needletail 0.7.4.
 niffler = "3.0.2"
@@ -117,8 +117,8 @@ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 indicatif = "0.18"
 
 # Succinct data structures (same versions as sshash-rs)
-sux = { version = "0.15.4", default-features = false, features = ["epserde", "rayon"] }
-epserde = "0.13.2"
+sux = { workspace = true }
+epserde = "0.13.4"
 memmap2 = { workspace = true }
 value-traits = "0.3"
 mem_dbg = "0.4.1"
@@ -135,12 +135,12 @@ mimalloc = { version = "0.1.48", optional = true }
 # 0.3.1 minimum: 0.3.0's shared pool had a lost-wakeup in its release path
 # that could deadlock every attached decoder once a broker shrank the pool
 # enough to keep admission on the contended slow path. See CHANGELOG 0.9.1.
-rapidgzip-core = { version = "0.3.1", optional = true }
+rapidgzip-core = { version = "0.3.2", optional = true }
 
 thread-broker = { version = "0.1.0", path = "crates/thread-broker" }
 
 # Serial gzip decoding (see `io::fastx::open_serial`).
-sirocco = "0.3"
+sirocco = "0.4.2"
 # Synchronized in-memory `BatchStream` preprocessing via seqproc.
 seqproc = { version = "0.2.0", optional = true }
 
